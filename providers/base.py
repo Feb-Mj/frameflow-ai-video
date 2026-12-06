@@ -23,7 +23,7 @@ class PreSubmitError(ProviderError):
 def redact_secret_text(message):
     message = re.sub(r"(?i)(bearer\s+)[^\s\"']+", r"\1[已隐藏]", str(message))
     message = re.sub(r"(?i)(api[_-]?key[\"']?\s*[:=]\s*)[^\s,}\"']+", r"\1[已隐藏]", message)
-    message = re.sub(r"\b(sk-[A-Za-z0-9_\-]{6,})\b", "[已隐藏]", message)
+    message = re.sub(r"\b(?:sk-|AIza|gsk_|bionic_|github_pat_)[A-Za-z0-9_\-]{6,}\b", "[已隐藏]", message)
     return re.sub(r"(https?://)[^/\s:@]+:[^/\s@]+@", r"\1[已隐藏]@", message)[:500]
 
 

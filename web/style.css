@@ -1641,5 +1641,20 @@ dialog .actions {
 .ref-remove{border:0;background:transparent;color:var(--muted);padding:0 4px;min-height:0;font-size:13px;line-height:1;border-radius:4px}
 .ref-remove:hover:not(:disabled){background:#3a2723;color:#ffac8f;border-color:transparent}
 .task-filters{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:0 0 14px}
-.task-filters select{min-width:150px;max-width:240px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);color:var(--text);font-size:12px}
-@media(max-width:760px){.compare-grid,.default-roles-grid{grid-template-columns:1fr}.lightbox,.compare-modal,.detail-modal{width:calc(100vw - 16px);padding:18px}}
+.task-filters select,.model-filters select,.model-filters input{min-width:150px;max-width:260px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);color:var(--text);font-size:12px}
+.model-filters{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:0 0 16px}
+.model-filters input{flex:1 1 220px;max-width:340px}
+.project-switcher{max-width:260px;padding:5px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);color:var(--text);font-size:12px;font-weight:500;cursor:pointer}
+.project-switcher:hover{border-color:#494b56}
+.shot-tracks{display:inline-flex;gap:3px;margin-left:6px;vertical-align:middle}
+.shot-tracks em{font-style:normal;font-size:10px;padding:1px 4px;border-radius:4px;border:1px solid var(--line);color:#6f727d;background:#191b22}
+.shot-tracks em.on{border-color:#314a3c;background:#20332a;color:var(--green)}
+.slot-summary{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 12px}
+.slot-summary button.pill{cursor:pointer}
+.task-hide-cancelled{margin:0 4px;font-size:12px}
+.script-role-actions{margin-bottom:12px}
+.field-align-end{justify-content:flex-end}
+.scan-presets{margin:8px 0}
+.scan-actions{margin-top:10px}
+#toast{cursor:pointer}
+@media(max-width:760px){.compare-grid,.default-roles-grid{grid-template-columns:1fr}.lightbox,.compare-modal,.detail-modal{width:calc(100vw - 16px);padding:18px}.project-switcher{max-width:150px}}

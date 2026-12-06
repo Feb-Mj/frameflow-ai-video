@@ -1567,7 +1567,7 @@ class WorkflowTest(unittest.TestCase):
     def test_frontend_contract_and_version(self):
         code, health = self.req("/api/health")
         self.check("健康检查", code, 200)
-        self.check("应用版本0.3.2", health["version"], "0.3.2")
+        self.check("应用版本0.3.3", health["version"], "0.3.3")
         self.check("双模运行标识", health["mode"], "local-dual")
         js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
         for needle in ["style_anchor: v.style_anchor", 'mode: form.querySelector(`[name="mode-${role.id}"]`)',
@@ -1579,8 +1579,14 @@ class WorkflowTest(unittest.TestCase):
                        "discover-models", "restore-model", "role-default", "edit-limits",
                        "remove-reference", "stop-animatic", "data-task-filter",
                        "batch-total-preview", "batch-paid-confirm", "roles_bulk",
-                       "parseExtraHeaders", "当前无活跃项目，已自动显示归档项目"]:
+                       "parseExtraHeaders", "当前无活跃项目，已自动显示归档项目",
+                       "quick-switch-project", "data-model-filter", "save-all-roles",
+                       "clone-model", "add-model-for-role", "scan-custom-local",
+                       "quick-add-custom-local", "batch-role-warning", "lightbox-nav",
+                       "toggle-hide-cancelled", "shot-tracks", "slot-summary",
+                       "model-bind-role", "Bionic"]:
             self.check("前端契约 " + needle, needle in js, True)
+        self.check("本地模式开放可选Key输入", 'isLocal || isSay ? "none"' in js, False)
         self.check("修复岗位卡片重复id", 'id="model-${r.id}"' in js, False)
         source = (ROOT / "server.py").read_text(encoding="utf-8")
         self.check("save_project不再全表删除jobs", "DELETE FROM jobs WHERE project_id" in source, False)
@@ -1588,6 +1594,107 @@ class WorkflowTest(unittest.TestCase):
         self.check("render执行不持全局锁", "never hold the global" in source, True)
         launcher = (WORKSPACE / "启动视频工作台.command").read_text(encoding="utf-8")
         self.check("启动脚本核验frameflow标识", '"frameflow"' in launcher, True)
+
+    def test_v033_bionic_local_key_presets_and_clone_reuse(self):
+        from providers.base import redact_secret_text
+
+        code, presets = self.req("/api/models/presets")
+        self.check("预设扩展覆盖主流云端与本地", (code, len(presets["cloud"]) >= 12, len(presets["local"]) >= 7), (200, True, True))
+        cloud_ids = {item["id"] for item in presets["cloud"]}
+        local_ids = {item["id"] for item in presets["local"]}
+        self.check("含Bionic与LM Studio本地预设", {"bionic", "lm_studio", "ollama", "open_webui"}.issubset(local_ids), True)
+        self.check("含Gemini/智谱/Kimi/MiniMax/OpenRouter/万相生图预设",
+                   {"gemini_openai", "zhipu_glm", "moonshot_kimi", "minimax_openai", "openrouter", "dashscope_wanx_img"}.issubset(cloud_ids),
+                   True)
+
+        bionic_token = "bionic_local_secret_7788"
+        self.check("脱敏覆盖AIza与bionic前缀",
+                   "AIzaSyTestKey123456" not in redact_secret_text("err AIzaSyTestKey123456")
+                   and bionic_token not in redact_secret_text("err " + bionic_token),
+                   True)
+
+        class MockBionicHandler(server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, payload, status=200):
+                raw = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.headers.get("Authorization") != f"Bearer {bionic_token}":
+                    return self.reply({"error": "missing bearer token"}, 401)
+                if self.path == "/v1/models":
+                    return self.reply({"data": [{"id": "bionic-qwen"}, {"id": "bionic-vl"}]})
+                return self.reply({"error": "not found"}, 404)
+
+        srv = server.ThreadingHTTPServer(("127.0.0.1", 0), MockBionicHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        stored_keys = {}
+
+        def fake_write(model_id, value):
+            stored_keys[f"keychain:{model_id}/frameflow"] = value
+
+        def fake_secret(ref):
+            return stored_keys.get(ref, "")
+
+        try:
+            endpoint = f"http://127.0.0.1:{srv.server_port}/v1"
+            code, unauth = self.req("/api/models/discover", {
+                "access": "local", "protocol": "openai_compat", "endpoint": endpoint,
+            })
+            self.check("本地鉴权服务无Key给出提示", (code, "Bionic" in unauth.get("error", "") or "API Key" in unauth.get("error", "")), (400, True))
+
+            code, disc = self.req("/api/models/discover", {
+                "access": "local", "protocol": "openai_compat", "endpoint": endpoint, "key": bionic_token,
+            })
+            self.check("本地Bionic带Key拉取模型成功", (code, disc["ok"], "bionic-qwen" in disc["models"]), (200, True, True))
+
+            with mock.patch.object(server, "write_model_key", side_effect=fake_write), \
+                 mock.patch.object(server, "secret", side_effect=fake_secret), \
+                 mock.patch("providers.base.secret", side_effect=fake_secret):
+                code, created = self.req("/api/models/create", {
+                    "name": "Bionic · Qwen", "provider_name": "Bionic", "access": "local",
+                    "protocol": "openai_compat", "endpoint": endpoint, "model": "bionic-qwen",
+                    "capabilities": ["text"], "key": bionic_token,
+                })
+                self.check("本地Bionic带Key创建入钥匙串", (code, created["model"]["auth_mode"], created["model"]["key_ready"]), (201, "keychain", True))
+                m1 = created["model"]
+                code, tested = self.req("/api/models/test", {"id": m1["id"]})
+                self.check("本地Bionic连接测试通过", (code, tested["ok"]), (200, True))
+
+                code, disc_clone = self.req("/api/models/discover", {
+                    "access": "local", "protocol": "openai_compat", "endpoint": endpoint, "clone_key_from": m1["id"],
+                })
+                self.check("同主机clone_key_from免输Key拉取列表", (code, disc_clone["ok"], "bionic-vl" in disc_clone["models"]), (200, True, True))
+
+                code, cloned = self.req("/api/models/create", {
+                    "name": "Bionic · VL", "provider_name": "Bionic", "access": "local",
+                    "protocol": "openai_compat", "endpoint": endpoint, "model": "bionic-vl",
+                    "capabilities": ["review"], "clone_key_from": m1["id"],
+                })
+                self.check("同主机clone_key_from创建第二个模型", (code, cloned["model"]["auth_mode"], cloned["model"]["key_ready"]), (201, "keychain", True))
+                self.check("克隆模型写入独立钥匙串账号", f"keychain:{cloned['model']['id']}/frameflow" in stored_keys, True)
+
+                code, bad_clone = self.req("/api/models/create", {
+                    "name": "跨主机盗用测试", "provider_name": "Bionic", "access": "local",
+                    "protocol": "openai_compat", "endpoint": "http://127.0.0.1:9999/v1", "model": "evil",
+                    "capabilities": ["text"], "clone_key_from": m1["id"],
+                })
+                self.check("禁止跨主机复用凭据", code, 400)
+
+                with server.connect() as db:
+                    raw_lib = db.execute("SELECT value FROM settings WHERE key='model_library'").fetchone()[0]
+                self.check("数据库绝不存本地Bionic明文Key", bionic_token in raw_lib, False)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=3)
 
     def test_v032_prompts_storyboard_fences_and_review_keyframe(self):
         from providers.base import PreSubmitError

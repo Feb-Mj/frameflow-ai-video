@@ -84,13 +84,17 @@ let projects = [],
   runtimeStatus = null,
   jobPollTimer = null,
   lastJobSignature = "",
-  taskFilter = { shot: "", kind: "", status: "" };
+  taskFilter = { shot: "", kind: "", status: "" },
+  hideCancelledTasks = false,
+  modelFilter = { access: "", capability: "", query: "" },
+  lightboxAssetId = null;
 function toast(msg, error = false) {
   const el = $("#toast");
   el.textContent = msg;
+  el.title = "点击关闭提示";
   el.className = "show" + (error ? " error" : "");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (el.className = ""), 5000);
+  toastTimer = setTimeout(() => (el.className = ""), error ? 8000 : 4500);
 }
 async function api(url, body) {
   const res = await fetch(
@@ -206,8 +210,9 @@ function render() {
   if (!p) return;
   const waiting = p.jobs.filter((j) => ["waiting_external", "queued", "submitting", "running", "unknown_submit"].includes(j.status)).length;
   const label = navs.find((n) => n[0] === view)?.[2] || "";
+  const switchList = projects.some((x) => x.id === p.id) ? projects : [{ id: p.id, name: p.name, archived_at: p.archived_at }, ...projects];
   $("#app").innerHTML =
-    `<div class="shell"><aside class="sidebar"><a href="#" class="brand" data-action="nav" data-view="overview"><span class="brandmark">${icon("flow")}</span><span>FrameFlow<small>LOCAL VIDEO STUDIO</small></span></a><div class="side-label">Workspace / 工作空间</div><nav class="nav">${navs.map(([id, ic, title]) => `<button data-action="nav" data-view="${id}" class="${view === id ? "active" : ""}">${icon(ic)}${title}${id === "tasks" ? `<span class="count" data-job-count ${waiting ? "" : "hidden"}>${waiting}</span>` : ""}</button>`).join("")}</nav><div class="side-label">Current project</div><div class="side-project"><strong>${esc(p.name)}</strong><span>${p.brief.ratio} &nbsp; / &nbsp; ${p.brief.duration}s &nbsp; / &nbsp; ${activeShots().length} 个镜头</span></div><div class="side-bottom"><span class="localdot"></span>本地服务已连接<br>项目与素材保存在你的电脑<div class="version"><span>独立运行 · v0.3.2</span><span>LOCAL</span></div></div></aside><main class="main"><header class="topbar"><div class="breadcrumb"><span>工作空间</span><span>/</span><strong>${esc(p.name)}</strong><span>/</span><span>${label}</span></div><div class="top-actions"><span class="save">${dirty ? "有未保存的修改" : "已保存至本机"} · ${p.updated_at.slice(11, 16)}</span>${button(icon("plus") + "新建项目", "new-project", "small ghost")}<span class="avatar">本机</span></div></header><div class="page" id="page">${pageContent()}<div class="footer-note"><span>FrameFlow · 本地优先，逐个镜头完成你的故事</span><span>${p.roles.some((r) => r.mode === "api") ? "API 队列 / 外部手动双模" : "外部手动执行 / API 岗位可配置"}</span></div></div></main></div>`;
+    `<div class="shell"><aside class="sidebar"><a href="#" class="brand" data-action="nav" data-view="overview"><span class="brandmark">${icon("flow")}</span><span>FrameFlow<small>LOCAL VIDEO STUDIO</small></span></a><div class="side-label">Workspace / 工作空间</div><nav class="nav">${navs.map(([id, ic, title]) => `<button data-action="nav" data-view="${id}" class="${view === id ? "active" : ""}">${icon(ic)}${title}${id === "tasks" ? `<span class="count" data-job-count ${waiting ? "" : "hidden"}>${waiting}</span>` : ""}</button>`).join("")}</nav><div class="side-label">Current project</div><div class="side-project"><strong>${esc(p.name)}</strong><span>${p.brief.ratio} &nbsp; / &nbsp; ${p.brief.duration}s &nbsp; / &nbsp; ${activeShots().length} 个镜头</span></div><div class="side-bottom"><span class="localdot"></span>本地服务已连接<br>项目与素材保存在你的电脑<div class="version"><span>独立运行 · v0.3.3</span><span>LOCAL</span></div></div></aside><main class="main"><header class="topbar"><div class="breadcrumb"><span>工作空间</span><span>/</span><select class="project-switcher" data-action="quick-switch-project" aria-label="快速切换项目">${switchList.map((x) => `<option value="${x.id}" ${x.id === p.id ? "selected" : ""}>${esc(x.name)}${x.archived_at ? "（已归档）" : ""}</option>`).join("")}</select><span>/</span><span>${label}</span></div><div class="top-actions"><span class="save">${dirty ? "有未保存的修改 · Cmd+S 保存" : "已保存至本机"} · ${p.updated_at.slice(11, 16)}</span>${button(icon("plus") + "新建项目", "new-project", "small ghost")}<span class="avatar">本机</span></div></header><div class="page" id="page">${pageContent()}<div class="footer-note"><span>FrameFlow · 本地优先，逐个镜头完成你的故事</span><span>${p.roles.some((r) => r.mode === "api") ? "API 队列 / 外部手动双模" : "外部手动执行 / API 岗位可配置"}</span></div></div></main></div>`;
   persistNav();
 }
 async function refreshJobsView() {
@@ -240,7 +245,7 @@ async function refreshJobsView() {
       if (row) row.outerHTML = taskRow(job);
     }
     const total = $("[data-job-total]");
-    if (total && !(taskFilter.shot || taskFilter.kind || taskFilter.status)) {
+    if (total && !(hideCancelledTasks || taskFilter.shot || taskFilter.kind || taskFilter.status)) {
       total.textContent = `${p.jobs.length} 个候选任务`;
     }
     for (const key of ["confirmed", "unknown", "estimated"]) {
@@ -340,20 +345,28 @@ function workflow() {
     )
     .join(
       "",
-    )}</div>${flowTab === "brief" ? `<div class="two-col"><form class="panel panel-pad" data-form="brief"><div class="form-grid">${field("项目名称", "name", p.name, "text", true)}${field("视频主题", "topic", b.topic, "textarea", true)}${field("目标受众", "audience", b.audience)}${field("视觉风格", "style", b.style)}${field("固定视觉锚点 / 角色画风前缀", "style_anchor", b.style_anchor || "", "textarea", true)}<div class="field"><label for="ratio">画幅</label><select name="ratio" id="ratio">${["9:16", "16:9", "1:1"].map((v) => `<option ${v === b.ratio ? "selected" : ""}>${v}</option>`).join("")}</select></div>${field("目标时长（秒）", "duration", b.duration, "number")}${field("生成预算上限（¥，人工预估）", "budget", b.budget, "number", true)}</div><div class="form-actions"><button class="primary" type="submit">${icon("save")}保存任务书</button>${button("确认任务书", "approve", "ghost", 'data-stage="brief"')}</div></form><aside class="panel panel-pad"><h2 class="section-title">让每个岗位拿到同一份任务书</h2><ol class="note-list"><li>主题决定叙事和分镜方向。</li><li>风格用于约束角色、色彩和参考素材。</li><li>预算是预估成本的提交上限；手动岗位不扣费，API 岗位需确认单价并受单日上限约束。</li><li>更新任务书会重置后续人工确认，历史素材保留。</li></ol><div class="subsection">项目参考图（最多 4 张）</div><div class="badge-line">${(p.reference_assets || []).map((a) => `<span class="pill ref-pill">${esc(a.name)}<button type="button" class="ref-remove" data-action="remove-reference" data-id="${a.id}" aria-label="移除参考图 ${esc(a.name)}" title="移除参考图">×</button></span>`).join("") || '<span class="muted">未上传</span>'}</div><div class="form-actions">${button(icon("upload") + "上传参考图", "upload-reference", "small ghost")}</div><p class="row-note">参考图会随图片/视频任务冻结记录 ID 与 SHA256，不覆盖历史任务。</p></aside></div>` : flowTab === "script" ? `<div class="two-col"><form class="panel panel-pad" data-form="script"><div class="field"><label for="script">脚本 / 旁白正文</label><textarea class="script-area" id="script" name="script" placeholder="在外部模型或已配置的文本 API 完成脚本后，可粘贴或自动写入这里。每行可作为一个镜头的旁白。">${esc(p.script)}</textarea><span class="help">按行建立分镜只执行文本拆分，不是 AI 生成；画面描述需要手动补充或用分镜岗位生成。</span></div><div class="form-actions"><button class="primary" type="submit">${icon("save")}保存脚本</button>${button("确认脚本", "approve", "ghost", 'data-stage="script"')}${button("按行建立分镜", "split-script", "ghost", p.shots.length ? "disabled" : "")}${button("按行同步旁白到现有镜头", "sync-script", "ghost", p.shots.length ? "" : "disabled")}</div></form><div class="panel panel-pad"><div class="eyebrow">WRITER → STORYBOARD</div><h2 class="section-title">脚本交接标准</h2><p class="row-note">当前策划模型：${esc(p.roles.find((r) => r.id === "writer").model || "尚未指定")}。可在任务中心为编剧岗位建立文本任务（手动导出或 API 自动执行）。</p><div class="schema-card">给编剧的输入：<br>主题、受众、时长、风格<br><br>要求输出：<br><strong>开场 → 叙事推进 → 收尾</strong><br>旁白按镜头分行，不添加无法实现的动作。</div><p class="row-note">确认脚本前，请先确认任务书。已存在分镜时不能再次批量拆分，避免覆盖素材关系。</p></div></div>` : `<div class="panel"><div class="panel-head"><h2>人工确认节点</h2><small>修改上游会重置下游确认</small></div><div class="table-wrap"><table><thead><tr><th>节点</th><th>验收要求</th><th>状态</th><th>操作</th></tr></thead><tbody>${stageKeys.map((k, i) => `<tr><td>0${i + 1} · ${stageLabels[i]}</td><td>${["主题、画幅、预算已保存", "脚本已保存并经人工确认", "每个镜头都有画面描述", "每个镜头均采用画面素材", "已导入外部剪辑成片", "四项检查全部完成"][i]}</td><td><span class="pill ${p.approvals[k] ? "good" : ""}">${p.approvals[k] ? "已确认" : "待确认"}</span></td><td>${button("进入节点", "stage", "small ghost", `data-stage="${k}"`)} ${button("确认", "approve", "small", `data-stage="${k}" ${p.approvals[k] ? "disabled" : ""}`)}</td></tr>`).join("")}</tbody></table></div></div>`}`;
+    )}</div>${flowTab === "brief" ? `<div class="two-col"><form class="panel panel-pad" data-form="brief"><div class="form-grid">${field("项目名称", "name", p.name, "text", true)}${field("视频主题", "topic", b.topic, "textarea", true)}${field("目标受众", "audience", b.audience)}${field("视觉风格", "style", b.style)}${field("固定视觉锚点 / 角色画风前缀", "style_anchor", b.style_anchor || "", "textarea", true)}<div class="field"><label for="ratio">画幅</label><select name="ratio" id="ratio">${["9:16", "16:9", "1:1"].map((v) => `<option ${v === b.ratio ? "selected" : ""}>${v}</option>`).join("")}</select></div>${field("目标时长（秒）", "duration", b.duration, "number")}${field("生成预算上限（¥，人工预估）", "budget", b.budget, "number", true)}</div><div class="form-actions"><button class="primary" type="submit">${icon("save")}保存任务书</button>${button("确认任务书", "approve", "ghost", 'data-stage="brief"')}</div></form><aside class="panel panel-pad"><h2 class="section-title">让每个岗位拿到同一份任务书</h2><ol class="note-list"><li>主题决定叙事和分镜方向。</li><li>风格用于约束角色、色彩和参考素材。</li><li>预算是预估成本的提交上限；手动岗位不扣费，API 岗位需确认单价并受单日上限约束。</li><li>更新任务书会重置后续人工确认，历史素材保留。</li></ol><div class="subsection">项目参考图（最多 4 张）</div><div class="badge-line">${(p.reference_assets || []).map((a) => `<span class="pill ref-pill">${esc(a.name)}<button type="button" class="ref-remove" data-action="remove-reference" data-id="${a.id}" aria-label="移除参考图 ${esc(a.name)}" title="移除参考图">×</button></span>`).join("") || '<span class="muted">未上传</span>'}</div><div class="form-actions">${button(icon("upload") + "上传参考图", "upload-reference", "small ghost")}</div><p class="row-note">参考图会随图片/视频任务冻结记录 ID 与 SHA256，不覆盖历史任务。</p></aside></div>` : flowTab === "script" ? `<div class="two-col"><form class="panel panel-pad" data-form="script"><div class="field"><label for="script">脚本 / 旁白正文</label><textarea class="script-area" id="script" name="script" placeholder="在外部模型或已配置的文本 API 完成脚本后，可粘贴或自动写入这里。每行可作为一个镜头的旁白。">${esc(p.script)}</textarea><span class="help">按行建立分镜只执行文本拆分，不是 AI 生成；画面描述需要手动补充或用分镜岗位生成。</span></div><div class="form-actions"><button class="primary" type="submit">${icon("save")}保存脚本</button>${button("确认脚本", "approve", "ghost", 'data-stage="script"')}${button("按行建立分镜", "split-script", "ghost", p.shots.length ? "disabled" : "")}${button("按行同步旁白到现有镜头", "sync-script", "ghost", p.shots.length ? "" : "disabled")}</div></form><div class="panel panel-pad"><div class="eyebrow">WRITER → STORYBOARD</div><h2 class="section-title">脚本交接标准</h2><p class="row-note">当前策划模型：${esc(p.roles.find((r) => r.id === "writer").model || "尚未指定")}。可在任务中心为编剧岗位建立文本任务（手动导出或 API 自动执行）。</p><div class="actions script-role-actions">${button("配置 / 接入策划模型", "nav", "small ghost", 'data-view="models"')}</div><div class="schema-card">给编剧的输入：<br>主题、受众、时长、风格<br><br>要求输出：<br><strong>开场 → 叙事推进 → 收尾</strong><br>旁白按镜头分行，不添加无法实现的动作。</div><p class="row-note">确认脚本前，请先确认任务书。已存在分镜时不能再次批量拆分，避免覆盖素材关系。</p></div></div>` : `<div class="panel"><div class="panel-head"><h2>人工确认节点</h2><small>修改上游会重置下游确认</small></div><div class="table-wrap"><table><thead><tr><th>节点</th><th>验收要求</th><th>状态</th><th>操作</th></tr></thead><tbody>${stageKeys.map((k, i) => `<tr><td>0${i + 1} · ${stageLabels[i]}</td><td>${["主题、画幅、预算已保存", "脚本已保存并经人工确认", "每个镜头都有画面描述", "每个镜头均采用画面素材", "已导入外部剪辑成片", "四项检查全部完成"][i]}</td><td><span class="pill ${p.approvals[k] ? "good" : ""}">${p.approvals[k] ? "已确认" : "待确认"}</span></td><td>${button("进入节点", "stage", "small ghost", `data-stage="${k}"`)} ${button("确认", "approve", "small", `data-stage="${k}" ${p.approvals[k] ? "disabled" : ""}`)}</td></tr>`).join("")}</tbody></table></div></div>`}`;
 }
 function field(label, name, value, type = "text", wide = false) {
   return `<div class="field ${wide ? "wide" : ""}"><label for="${name}">${label}</label>${type === "textarea" ? `<textarea id="${name}" name="${name}">${esc(value)}</textarea>` : `<input id="${name}" name="${name}" type="${type}" value="${esc(value)}" ${type === "number" ? 'min="0" step="any"' : ""}>`}</div>`;
 }
 function shots() {
   const s = currentShot();
-  return `${head("分镜工作台", "以镜头为单位管理画面、旁白、运镜与生成提示词。", button(icon("plus") + "新增镜头", "add-shot", "primary"))}${p.shots.length ? `<div class="shot-layout"><div class="shot-list">${p.shots.map((x, i) => `<button class="${x.id === s.id ? "active" : ""} ${x.archived ? "archived-shot" : ""}" data-action="choose-shot" data-id="${x.id}"><span>${String(i + 1).padStart(2, "0")}</span><div><strong>${esc(x.title)}</strong><small>${x.duration}s · ${x.candidates.length} 候选 · ${x.selected ? "已采用" : "待素材"}</small></div></button>`).join("")}${button(icon("plus") + "新增镜头", "add-shot", "ghost")}</div><section><form class="panel panel-pad" data-form="shot" data-id="${s.id}"><div class="shot-editor-head"><h2>${esc(s.title)}</h2><div class="actions">${button("上移", "move-shot", "small ghost", `data-id="${s.id}" data-direction="up" ${p.shots[0].id === s.id ? "disabled" : ""}`)}${button("下移", "move-shot", "small ghost", `data-id="${s.id}" data-direction="down" ${p.shots.at(-1).id === s.id ? "disabled" : ""}`)}${button("后插", "insert-shot", "small ghost", `data-id="${s.id}"`)}${button("复制", "duplicate-shot", "small ghost", `data-id="${s.id}"`)}${s.archived ? button("恢复", "restore-shot", "small ghost", `data-id="${s.id}"`) : button("归档", "archive-shot", "small ghost", `data-id="${s.id}"`)}</div></div><div class="form-grid">${field("镜头名称", "title", s.title)}${field("时长（秒）", "duration", s.duration, "number")}${field("画面描述", "visual", s.visual, "textarea", true)}${field("旁白 / 台词", "narration", s.narration, "textarea", true)}${field("运镜方式", "camera", s.camera)}${field("制作备注", "notes", s.notes)}${field("生成提示词（任务建立时冻结）", "prompt", s.prompt, "textarea", true)}</div><div class="form-actions"><button class="primary" type="submit">${icon("save")}保存镜头</button>${button("由画面+风格+运镜重建提示词", "build-prompt", "ghost", `data-id="${s.id}"`)}${button("查看候选", "shot-candidates", "ghost", `data-id="${s.id}"`)}${button("建立批次", "batch", "ghost", `data-id="${s.id}"`)}</div></form>${s.prompt_stale ? notice("画面描述已变化，但生成提示词仍来自旧描述。请重建提示词或确认继续使用。") : ""}${notice("修改镜头不会覆盖旧任务和旧素材，但会重置分镜及后续确认。请人工核对已有采用素材，必要时建立新批次。")}<div class="panel panel-pad"><h2 class="section-title">当前采用画面</h2>${assetFor(s) ? `<div class="final-preview">${media(assetFor(s), true)}</div>` : `<div class="upload-zone">还没有采用素材。导入候选后，在候选素材页面选择一份图片或视频。</div>`}</div></section></div>` : empty("从第一个镜头开始", "可以按脚本行数建立分镜，或手动新增。", button("新增镜头", "add-shot", "primary"))}`;
+  return `${head("分镜工作台", "以镜头为单位管理画面、旁白、运镜与生成提示词。", button(icon("plus") + "新增镜头", "add-shot", "primary"))}${p.shots.length ? `<div class="shot-layout"><div class="shot-list">${p.shots.map((x, i) => `<button class="${x.id === s.id ? "active" : ""} ${x.archived ? "archived-shot" : ""}" data-action="choose-shot" data-id="${x.id}"><span>${String(i + 1).padStart(2, "0")}</span><div><strong>${esc(x.title)}</strong><small>${x.duration}s · ${x.candidates.length} 候选 <span class="shot-tracks"><em class="${x.slots?.keyframe ? "on" : ""}" title="关键帧">图</em><em class="${x.slots?.clip ? "on" : ""}" title="动态视频">视</em><em class="${x.slots?.voice ? "on" : ""}" title="配音">音</em></span></small></div></button>`).join("")}${button(icon("plus") + "新增镜头", "add-shot", "ghost")}</div><section><form class="panel panel-pad" data-form="shot" data-id="${s.id}"><div class="shot-editor-head"><h2>${esc(s.title)}</h2><div class="actions">${button("上移", "move-shot", "small ghost", `data-id="${s.id}" data-direction="up" ${p.shots[0].id === s.id ? "disabled" : ""}`)}${button("下移", "move-shot", "small ghost", `data-id="${s.id}" data-direction="down" ${p.shots.at(-1).id === s.id ? "disabled" : ""}`)}${button("后插", "insert-shot", "small ghost", `data-id="${s.id}"`)}${button("复制", "duplicate-shot", "small ghost", `data-id="${s.id}"`)}${s.archived ? button("恢复", "restore-shot", "small ghost", `data-id="${s.id}"`) : button("归档", "archive-shot", "small ghost", `data-id="${s.id}"`)}</div></div><div class="form-grid">${field("镜头名称", "title", s.title)}${field("时长（秒）", "duration", s.duration, "number")}${field("画面描述", "visual", s.visual, "textarea", true)}${field("旁白 / 台词", "narration", s.narration, "textarea", true)}${field("运镜方式", "camera", s.camera)}${field("制作备注", "notes", s.notes)}${field("生成提示词（任务建立时冻结）", "prompt", s.prompt, "textarea", true)}</div><div class="form-actions"><button class="primary" type="submit">${icon("save")}保存镜头</button>${button("由画面+风格+运镜重建提示词", "build-prompt", "ghost", `data-id="${s.id}"`)}${button("查看候选", "shot-candidates", "ghost", `data-id="${s.id}"`)}${button("建立批次", "batch", "ghost", `data-id="${s.id}"`)}</div></form>${s.prompt_stale ? notice("画面描述已变化，但生成提示词仍来自旧描述。请重建提示词或确认继续使用。") : ""}${notice("修改镜头不会覆盖旧任务和旧素材，但会重置分镜及后续确认。请人工核对已有采用素材，必要时建立新批次。")}<div class="panel panel-pad"><h2 class="section-title">当前采用画面</h2>${assetFor(s) ? `<div class="final-preview">${media(assetFor(s), true)}</div>` : `<div class="upload-zone">还没有采用素材。导入候选后，在候选素材页面选择一份图片或视频。</div>`}</div></section></div>` : empty("从第一个镜头开始", "可以按脚本行数建立分镜，或手动新增。", button("新增镜头", "add-shot", "primary"))}`;
 }
 function candidates() {
   const s = currentShot();
-  return `${head("候选素材", "多种子并排查看、评分和采用，让选择有据可查。", (p.shots.length ? button(icon("upload") + "导入候选", "upload", "ghost", `data-id="${s.id}"`) + button(icon("plus") + "建立生成批次", "batch", "primary", `data-id="${s.id}"`) : "") + button(icon("upload") + "上传 BGM", "upload-bgm", "ghost") + button("清除 BGM", "clear-bgm", "ghost", p.bgm_asset ? "" : "disabled"))}${notice("图片进关键帧槽、视频进视频槽、音频进配音槽；点击素材打开全屏灯箱，可勾选两份做 A/B 同屏对比。支持多选与拖拽导入，未保存评价不会丢失。")}${p.bgm_asset ? `<div class="hint-box">${icon("mic")}<span>当前 BGM：${esc(p.bgm_asset.name)} · ${(p.bgm_asset.bytes / 1024 / 1024).toFixed(2)} MB</span></div>` : ""}${
+  const slotSummaryHtml = s
+    ? `<div class="slot-summary">${[["keyframe", "关键帧"], ["clip", "动态视频"], ["voice", "配音"]].map(([slot, label]) => {
+        const a = slotAsset(s, slot);
+        return a
+          ? `<button type="button" class="pill good" data-action="lightbox" data-id="${a.id}">${label}：${esc(a.name)}</button>`
+          : `<span class="pill">${label}：未采用</span>`;
+      }).join("")}</div>`
+    : "";
+  return `${head("候选素材", "多种子并排查看、评分和采用，让选择有据可查。", (p.shots.length ? button(icon("upload") + "导入候选", "upload", "ghost", `data-id="${s.id}"`) + button(icon("plus") + "建立生成批次", "batch", "primary", `data-id="${s.id}"`) : "") + button(icon("upload") + "上传 BGM", "upload-bgm", "ghost") + button("清除 BGM", "clear-bgm", "ghost", p.bgm_asset ? "" : "disabled"))}${notice("图片进关键帧槽、视频进视频槽、音频进配音槽；点击素材打开全屏灯箱（支持 ←/→ 切换），可勾选两份做 A/B 同屏对比。支持多选与拖拽导入，未保存评价不会丢失。")}${p.bgm_asset ? `<div class="hint-box">${icon("mic")}<span>当前 BGM：${esc(p.bgm_asset.name)} · ${(p.bgm_asset.bytes / 1024 / 1024).toFixed(2)} MB</span></div>` : ""}${
     p.shots.length
-      ? `<div class="filter-row"><label class="field-label" for="candidate-shot">当前镜头</label><select id="candidate-shot" data-action="shot-filter">${p.shots.map((x, i) => `<option value="${x.id}" ${x.id === s.id ? "selected" : ""}>${String(i + 1).padStart(2, "0")} · ${esc(x.title)}（${x.candidates.length} 个候选）</option>`).join("")}</select><span class="pill">${s.selected ? "已选择采用版本" : "等待采用素材"}</span>${button(`${showArchivedCandidates ? "隐藏" : "显示"}已归档候选（${s.candidates.filter((a) => a.archived).length}）`, "toggle-archived-candidates", "small ghost")}${compareIds.length === 2 ? button("A/B 对比", "compare-open", "small primary") : ""}</div><div class="dropzone" data-dropzone="candidate" data-sid="${s.id}">${icon("upload")}<strong>拖拽文件到这里</strong><span>支持一次多选图片、视频或配音；每次最多100MB</span></div>${
+      ? `<div class="filter-row"><label class="field-label" for="candidate-shot">当前镜头</label><select id="candidate-shot" data-action="shot-filter">${p.shots.map((x, i) => `<option value="${x.id}" ${x.id === s.id ? "selected" : ""}>${String(i + 1).padStart(2, "0")} · ${esc(x.title)}（${x.candidates.length} 个候选）</option>`).join("")}</select><span class="pill">${s.selected ? "已选择采用版本" : "等待采用素材"}</span>${button(`${showArchivedCandidates ? "隐藏" : "显示"}已归档候选（${s.candidates.filter((a) => a.archived).length}）`, "toggle-archived-candidates", "small ghost")}${compareIds.length === 2 ? button("A/B 对比", "compare-open", "small primary") : ""}</div>${slotSummaryHtml}<div class="dropzone" data-dropzone="candidate" data-sid="${s.id}">${icon("upload")}<strong>拖拽文件到这里</strong><span>支持一次多选图片、视频或配音；每次最多100MB</span></div>${
           (showArchivedCandidates ? s.candidates : s.candidates.filter((a) => !a.archived)).length
             ? `<div class="candidate-grid">${(showArchivedCandidates ? s.candidates : s.candidates.filter((a) => !a.archived))
                 .map((a) => {
@@ -431,16 +444,46 @@ function defaultRolesBar() {
     return `<div class="field"><label for="default-role-${r.id}">${esc(r.name)}</label><select id="default-role-${r.id}" data-action="role-default" data-role="${r.id}"><option value="">无默认（不自动绑定）</option>${compat.map((m) => `<option value="${m.id}" ${modelDefaults[r.id] === m.id ? "selected" : ""}>${esc(m.name)} · ${esc(m.model)}</option>`).join("")}</select></div>`;
   }).join("")}</div></div>`;
 }
+function filteredModels() {
+  const q = (modelFilter.query || "").trim().toLowerCase();
+  return modelLibrary.filter((m) =>
+    (!modelFilter.access || m.access === modelFilter.access) &&
+    (!modelFilter.capability || (m.capabilities || []).includes(modelFilter.capability)) &&
+    (!q || [m.name, m.provider_name, m.model, m.endpoint, m.category].some((v) => String(v || "").toLowerCase().includes(q)))
+  );
+}
+function modelCardsHtml() {
+  const list = filteredModels();
+  if (!modelLibrary.length) {
+    return empty("还没有接入任何模型", "点击“添加云端 API”、“添加本地模型（含 Bionic / Ollama / LM Studio）”或“扫描本机模型”，30 秒完成接通。", button("添加云端 API", "add-model-cloud", "primary") + button("添加本地 / Bionic", "add-model-local", "small") + button("扫描本机模型", "scan-local", "small ghost"));
+  }
+  if (!list.length) {
+    return `<div class="panel panel-pad"><p class="muted">当前筛选条件下没有匹配的模型。</p></div>`;
+  }
+  return `<div class="role-grid">${list.map(modelCard).join("")}</div>`;
+}
+function updateModelCardsDOM() {
+  const wrap = $("#model-cards-wrap");
+  if (wrap) wrap.innerHTML = modelCardsHtml();
+  const count = $("#model-visible-count");
+  if (count) {
+    const visible = filteredModels().length;
+    count.textContent = visible === modelLibrary.length ? `${modelLibrary.length}` : `${visible} / ${modelLibrary.length}`;
+  }
+}
 function modelCard(m) {
   const stateClass = m.connection_status === "connected" ? "good" : m.connection_status === "failed" ? "warm" : "";
   const defaultRoleNames = p.roles.filter((r) => modelDefaults[r.id] === m.id).map((r) => r.name);
-  return `<article class="role-card model-card"><header><h2>${esc(m.name)}</h2><span class="pill">${m.access === "local" ? "本地" : "云端 API"}</span></header><p class="model-provider">${esc(m.provider_name)} · ${esc(m.model)} · ${esc(protocolNames[m.protocol] || m.protocol)}</p><div class="badge-line"><span class="pill ${stateClass}">${esc(m.connection_label)}</span><span class="pill ${m.key_ready ? "" : "warm"}">${modelCredBadge(m)}</span>${m.archived_at ? '<span class="pill warm">已归档</span>' : ""}</div>${defaultRoleNames.length ? `<div class="badge-line">${defaultRoleNames.map((n) => `<span class="pill blue">默认：${esc(n)}</span>`).join("")}</div>` : ""}<p class="model-endpoint" title="${esc(m.endpoint || "本机系统命令")}">${esc(m.endpoint || "本机系统命令（免地址）")}</p><div class="badge-line">${m.capabilities.map((k) => `<span class="pill">${modelKinds[k] || k}</span>`).join("")}</div>${m.last_error ? `<p class="model-error">${esc(m.last_error)}</p>` : ""}<div class="form-actions">${m.archived_at ? button("恢复模型", "restore-model", "small primary", `data-id="${m.id}"`) : button("测试连接", "test-model", "small ghost", `data-id="${m.id}"`) + button("编辑", "edit-model", "small", `data-id="${m.id}"`) + button("删除", "archive-model", "small ghost", `data-id="${m.id}"`)}</div></article>`;
+  return `<article class="role-card model-card"><header><h2>${esc(m.name)}</h2><span class="pill">${m.access === "local" ? "本地" : "云端 API"}</span></header><p class="model-provider">${esc(m.provider_name)} · ${esc(m.model)} · ${esc(protocolNames[m.protocol] || m.protocol)}</p><div class="badge-line"><span class="pill ${stateClass}">${esc(m.connection_label)}</span><span class="pill ${m.key_ready ? "" : "warm"}">${modelCredBadge(m)}</span>${m.archived_at ? '<span class="pill warm">已归档</span>' : ""}</div>${defaultRoleNames.length ? `<div class="badge-line">${defaultRoleNames.map((n) => `<span class="pill blue">默认：${esc(n)}</span>`).join("")}</div>` : ""}<p class="model-endpoint" title="${esc(m.endpoint || "本机系统命令")}">${esc(m.endpoint || "本机系统命令（免地址）")}</p><div class="badge-line">${m.capabilities.map((k) => `<span class="pill">${modelKinds[k] || k}</span>`).join("")}</div>${m.last_error ? `<p class="model-error">${esc(m.last_error)}</p>` : ""}<div class="form-actions">${m.archived_at ? button("恢复模型", "restore-model", "small primary", `data-id="${m.id}"`) : button("测试连接", "test-model", "small ghost", `data-id="${m.id}"`) + button("编辑", "edit-model", "small", `data-id="${m.id}"`) + button("同平台添新", "clone-model", "small ghost", `data-id="${m.id}"`) + button("删除", "archive-model", "small ghost", `data-id="${m.id}"`)}</div></article>`;
 }
 function models() {
-  return `${head("模型岗位", "自助添加云端 API 与本地模型，自动拉取模型列表并绑定到 6 个岗位。", button(icon("plus") + "添加云端 API", "add-model-cloud", "primary") + button(icon("plus") + "添加本地模型", "add-model-local", "small") + button("扫描本机模型", "scan-local", "small ghost") + button("预算与 FFmpeg", "edit-limits", "small ghost") + button("保存为全局默认岗位", "save-default-roles", "small ghost"))}${notice("全局模型库一次配置、多项目共用。新 API Key 只写入 macOS 系统钥匙串，不会回传页面或落盘；本地 Ollama / 局域网模型 / macOS 系统语音免密钥即可运行。")}${runtimeBar()}${modelLibrary.length ? defaultRolesBar() : ""}<div class="section-row"><h2 class="section-title">${icon("cpu")}已接入模型 <span class="pill">${modelLibrary.length}</span></h2>${button(showArchivedModels ? "隐藏已归档" : "显示已归档", "toggle-models", "small ghost")}</div>${modelLibrary.length ? `<div class="role-grid">${modelLibrary.map(modelCard).join("")}</div>` : empty("还没有接入任何模型", "点击“添加云端 API”、“添加本地模型”或“扫描本机模型”，30 秒完成接通。", button("添加云端 API", "add-model-cloud", "primary") + button("扫描本机模型", "scan-local", "small ghost"))}<div class="section-row"><h2 class="section-title">当前项目岗位分配</h2></div><div class="role-grid">${p.roles.map((r) => {
+  const filterActive = !!(modelFilter.access || modelFilter.capability || modelFilter.query);
+  const visibleCount = filteredModels().length;
+  const countText = visibleCount === modelLibrary.length ? `${modelLibrary.length}` : `${visibleCount} / ${modelLibrary.length}`;
+  return `${head("模型岗位", "自助添加云端 API 与本地模型（含 Bionic / Ollama / LM Studio），自动拉取模型列表并绑定到 6 个岗位。", button(icon("plus") + "添加云端 API", "add-model-cloud", "primary") + button(icon("plus") + "添加本地 / Bionic", "add-model-local", "small") + button("扫描本机模型", "scan-local", "small ghost") + button("预算与 FFmpeg", "edit-limits", "small ghost") + button("保存为全局默认岗位", "save-default-roles", "small ghost"))}${notice("全局模型库一次配置、多项目共用。云端与本地（如 Bionic / Open WebUI）API Key 均直写 macOS 系统钥匙串，绝不回传页面或落盘；免密本地服务留空 Key 即可运行。")}${runtimeBar()}${modelLibrary.length ? defaultRolesBar() : ""}<div class="section-row"><h2 class="section-title">${icon("cpu")}已接入模型 <span class="pill" id="model-visible-count">${countText}</span></h2>${button(showArchivedModels ? "隐藏已归档" : "显示已归档", "toggle-models", "small ghost")}</div>${modelLibrary.length ? `<div class="model-filters"><select data-model-filter="access" aria-label="按来源筛选"><option value="">全部来源</option><option value="remote" ${modelFilter.access === "remote" ? "selected" : ""}>云端 API</option><option value="local" ${modelFilter.access === "local" ? "selected" : ""}>本地模型</option></select><select data-model-filter="capability" aria-label="按能力筛选"><option value="">全部能力</option>${Object.entries(modelKinds).map(([k, label]) => `<option value="${k}" ${modelFilter.capability === k ? "selected" : ""}>${label}</option>`).join("")}</select><input type="search" id="model-search" data-model-filter="query" value="${esc(modelFilter.query)}" placeholder="搜索名称 / 平台 / 模型 ID / 地址…" aria-label="搜索已接入模型">${filterActive ? button("重置筛选", "reset-model-filter", "small ghost") : ""}</div>` : ""}<div id="model-cards-wrap">${modelCardsHtml()}</div><div class="section-row"><h2 class="section-title">当前项目岗位分配</h2><div class="actions">${button(icon("save") + "一键保存全部 6 岗位", "save-all-roles", "small primary")}${button("保存并设为全局默认", "save-default-roles", "small ghost")}</div></div><div class="role-grid">${p.roles.map((r) => {
     const bound = r.model_id ? modelLibrary.find((m) => m.id === r.model_id && !m.archived_at) : null;
     const compat = modelLibrary.filter((m) => !m.archived_at && m.enabled && m.capabilities.includes(r.kind));
-    return `<form class="role-card" data-form="role" data-id="${r.id}"><header><h2>${esc(r.name)}</h2><span class="pill">${r.kind.toUpperCase()}</span></header><div class="field"><label for="role-model-select-${r.id}">选择已接入模型</label><select name="model_id" id="role-model-select-${r.id}"><option value="">外部手动 / 旧 config 配置</option>${compat.map((m) => `<option value="${m.id}" ${r.model_id === m.id ? "selected" : ""}>${esc(m.name)} · ${esc(m.model)}</option>`).join("")}</select></div>${bound ? `<div class="badge-line"><span class="pill ${bound.connection_status === "connected" ? "good" : ""}">${esc(bound.connection_label)}</span><span class="pill">${modelCredBadge(bound)}</span></div>` : ""}<details class="legacy-fields"${r.model_id ? "" : " open"}><summary>旧手动 / config.local.json 兼容字段</summary>${field("旧供应商 / 执行工具", "provider-" + r.id, r.provider)}${field("旧模型名称或模型 ID", "model-" + r.id, r.model)}</details>${field("岗位职责 / 输入输出约定", "notes-" + r.id, r.notes, "textarea")}<div class="field"><label for="mode-${r.id}">执行模式</label><select name="mode-${r.id}" id="mode-${r.id}"><option value="manual" ${r.mode !== "api" ? "selected" : ""}>外部手动执行</option><option value="api" ${r.mode === "api" ? "selected" : ""}>API 自动执行</option></select></div><label class="check"><input type="checkbox" name="seed" ${r.seed ? "checked" : ""}>该模型支持请求种子（需自行核实）</label><div class="form-actions"><button type="submit" class="small">${icon("save")}保存岗位</button>${r.model_id ? button("测试连接", "test-model", "small ghost", `data-id="${r.model_id}"`) : r.mode === "api" ? button("测试旧供应商", "test-provider", "small ghost", `data-id="${r.id}"`) : ""}</div></form>`;
+    return `<form class="role-card" data-form="role" data-id="${r.id}"><header><h2>${esc(r.name)}</h2><span class="pill">${r.kind.toUpperCase()}</span></header><div class="field"><label for="role-model-select-${r.id}">选择已接入模型</label><select name="model_id" id="role-model-select-${r.id}"><option value="">外部手动 / 旧 config 配置</option>${compat.map((m) => `<option value="${m.id}" ${r.model_id === m.id ? "selected" : ""}>${esc(m.name)} · ${esc(m.model)}</option>`).join("")}</select></div>${bound ? `<div class="badge-line"><span class="pill ${bound.connection_status === "connected" ? "good" : ""}">${esc(bound.connection_label)}</span><span class="pill">${modelCredBadge(bound)}</span></div>` : ""}<details class="legacy-fields"${r.model_id ? "" : " open"}><summary>旧手动 / config.local.json 兼容字段</summary>${field("旧供应商 / 执行工具", "provider-" + r.id, r.provider)}${field("旧模型名称或模型 ID", "model-" + r.id, r.model)}</details>${field("岗位职责 / 输入输出约定", "notes-" + r.id, r.notes, "textarea")}<div class="field"><label for="mode-${r.id}">执行模式</label><select name="mode-${r.id}" id="mode-${r.id}"><option value="manual" ${r.mode !== "api" ? "selected" : ""}>外部手动执行</option><option value="api" ${r.mode === "api" ? "selected" : ""}>API 自动执行</option></select></div><label class="check"><input type="checkbox" name="seed" ${r.seed ? "checked" : ""}>该模型支持请求种子（需自行核实）</label><div class="form-actions"><button type="submit" class="small">${icon("save")}保存岗位</button>${button("+ 接入此岗位模型", "add-model-for-role", "small ghost", `data-role="${r.id}" data-kind="${r.kind}"`)}${r.model_id ? button("测试连接", "test-model", "small ghost", `data-id="${r.model_id}"`) : r.mode === "api" ? button("测试旧供应商", "test-provider", "small ghost", `data-id="${r.id}"`) : ""}</div></form>`;
   }).join("")}</div>`;
 }
 function presetButtonsHtml(access) {
@@ -449,7 +492,7 @@ function presetButtonsHtml(access) {
 }
 function protocolOptionsHtml(access, selected) {
   const opts = access === "local"
-    ? [["openai_compat", "OpenAI 兼容（Ollama / LM Studio / vLLM）"], ["macos_say", "macOS 系统内置语音（免地址免 Key）"], ["cloud_media", "本地异步媒体网关（生图 / 视频 / 语音）"]]
+    ? [["openai_compat", "OpenAI 兼容（Bionic / Ollama / LM Studio / vLLM）"], ["macos_say", "macOS 系统内置语音（免地址免 Key）"], ["cloud_media", "本地异步媒体网关（生图 / 视频 / 语音）"]]
     : [["openai_compat", "OpenAI 兼容 HTTPS（文本 / 生图 / 语音 / 预检）"], ["cloud_media", "异步云端媒体 API（动态镜头 / 生图 / 语音）"]];
   return opts.map(([id, label]) => `<option value="${id}" ${selected === id ? "selected" : ""}>${label}</option>`).join("");
 }
@@ -471,7 +514,19 @@ function syncModelFormUI() {
   const mediaFields = $("#cloud-media-fields");
   if (mediaFields) mediaFields.style.display = isMedia ? "" : "none";
   const keyField = $("#model-key-field");
-  if (keyField) keyField.style.display = isLocal || isSay ? "none" : "";
+  if (keyField) keyField.style.display = isSay ? "none" : "";
+  const keyLabel = $("#model-key-label");
+  if (keyLabel) {
+    keyLabel.textContent = isLocal
+      ? "API Key（可选 · 如 Bionic / Open WebUI / vLLM 开启鉴权则填写，直存钥匙串；免密留空）"
+      : "API Key（必填 · 直存 macOS 钥匙串，不落盘）";
+  }
+  const keyInput = $("#model-key");
+  if (keyInput && !form.dataset.id && !form.dataset.cloneFrom) {
+    keyInput.placeholder = isLocal
+      ? "本地服务若需鉴权（如 Bionic）可填 Key；免密服务留空"
+      : "输入 API Key（支持探测后保存）";
+  }
   const keyRefWrap = $("#model-key-ref-wrap");
   if (keyRefWrap) keyRefWrap.style.display = isSay ? "none" : "";
   const discoverBtn = form.querySelector('[data-action="discover-models"]');
@@ -488,12 +543,27 @@ function syncModelFormUI() {
       if (box) box.checked = true;
     });
   }
+  const bindSel = $("#model-bind-role");
+  if (bindSel && p) {
+    const checkedCaps = Array.from(form.querySelectorAll('[name="capabilities"]:checked')).map((x) => x.value);
+    const prev = bindSel.value || form.dataset.defaultBindRole || "";
+    const matchingRoles = p.roles.filter((r) => checkedCaps.includes(r.kind));
+    bindSel.innerHTML = `<option value="">仅加入模型库，稍后手动绑定</option>` +
+      matchingRoles.map((r) => `<option value="${r.id}" ${prev === r.id ? "selected" : ""}>立即绑定到「${esc(r.name)}」</option>`).join("");
+    form.dataset.defaultBindRole = "";
+  }
 }
-function modelModal(id = null, initialAccess = "remote") {
-  const m = modelLibrary.find((item) => item.id === id);
-  const access = m ? m.access : initialAccess;
-  const protocol = m ? m.protocol : "openai_compat";
-  showModal(`<form data-form="model" data-id="${m ? m.id : ""}"><h2>${m ? "编辑模型" : "自助接入模型"}</h2><div class="tab-switch"><input type="hidden" name="access" id="model-access" value="${access}">${button("云端 API", "switch-model-access", access === "remote" ? "active" : "", 'data-access="remote"')}${button("本地模型 / 系统语音", "switch-model-access", access === "local" ? "active" : "", 'data-access="local"')}</div><p class="row-note">云端 API 需 HTTPS 且密钥直存系统钥匙串；本地模型支持 127.0.0.1 / 局域网（如 192.168.x.x）与本机 macOS 语音。</p><div class="field"><label>常用预设模板（点击一键填表）</label><div id="preset-buttons" class="preset-bar">${presetButtonsHtml(access)}</div></div><div class="field"><label for="model-protocol">接口协议</label><select name="protocol" id="model-protocol">${protocolOptionsHtml(access, protocol)}</select></div><div class="form-grid">${field("模型显示名称", "name", m?.name || "")}${field("供应商 / 本地平台", "provider_name", m?.provider_name || "")}<div id="model-endpoint-field" class="field wide">${field("服务地址（OpenAI 填至 /v1；媒体填提交地址）", "endpoint", m?.endpoint || "")}</div>${field("模型 ID / 音色名", "model", m?.model || "")}${field("分类标签", "category", m?.category || "通用")}</div><div class="discover-box"><div class="actions">${button("拉取可用模型", "discover-models", "small ghost", `data-id="${m ? m.id : ""}"`)}<span id="discover-status" class="muted">填好地址（云端先填 Key）后可自动获取可用模型点击即填</span></div><div id="discover-chips" class="chip-list"></div></div><div id="cloud-media-fields" class="cloud-media-fields" style="display:none"><div class="form-grid">${field("异步轮询地址（含 {task_id}）", "poll_endpoint", m?.poll_endpoint || "", "text", true)}${field("健康检查地址（可选）", "health_endpoint", m?.health_endpoint || "", "text", true)}${field("任务 ID 路径", "task_id_path", m?.task_id_path || "id")}${field("状态字段路径", "status_path", m?.status_path || "status")}${field("结果 URL 路径", "result_url_path", m?.result_url_path || "url")}${field("参考图字段名", "reference_field", m?.reference_field || "reference_image")}${field('自定义请求头 JSON（可选，如 {"X-DashScope-Async": "enable"}）', "extra_headers", m?.extra_headers && Object.keys(m.extra_headers).length ? JSON.stringify(m.extra_headers, null, 2) : "", "textarea", true)}</div></div><div class="field" id="model-key-field"><label for="model-key">API Key（直存 macOS 钥匙串，不落盘）</label><input id="model-key" name="key" type="password" autocomplete="new-password" placeholder="${m?.key_ready ? "已配置；留空则保持原 Key" : "输入 API Key（支持探测后保存）"}"><div class="actions"><label class="check"><input type="checkbox" id="toggle-key">显示新输入的 Key</label>${m?.key_ready && m?.auth_mode === "keychain" ? button("删除钥匙串 Key", "delete-model-key", "small ghost", `data-id="${m.id}"`) : ""}</div></div><details id="model-key-ref-wrap" class="legacy-fields"><summary>高级：手动填写凭据引用（keychain:/env:，可选）</summary><div class="field"><label for="model-key-ref">凭据引用</label><input id="model-key-ref" name="key_ref" value="" placeholder="例如 env:DEEPSEEK_API_KEY；留空保持原引用"></div></details><fieldset class="model-capabilities"><legend>支持能力（自动匹配可绑定岗位）</legend>${["text", "image", "video", "audio", "review"].map((k) => `<label class="check"><input type="checkbox" name="capabilities" value="${k}" ${(m?.capabilities || ["text", "image", "audio", "review"]).includes(k) ? "checked" : ""}>${modelKinds[k]}</label>`).join("")}</fieldset>${field("用途与备注", "notes", m?.notes || "", "textarea", true)}<label class="check"><input type="checkbox" name="enabled" ${!m || m.enabled ? "checked" : ""}>启用此模型</label><div class="actions">${button("取消", "close-modal", "ghost")}${button("保存并测试连接", "save-and-test-model", "ghost")}<button class="primary" type="submit">保存模型</button></div></form>`);
+function modelModal(id = null, initialAccess = "remote", opts = {}) {
+  const m = id ? modelLibrary.find((item) => item.id === id) : null;
+  const src = !m && opts.cloneFromId ? modelLibrary.find((item) => item.id === opts.cloneFromId) : null;
+  const base = m || src;
+  const access = base ? base.access : initialAccess;
+  const defaultProto = opts.presetKind === "video" ? "cloud_media" : "openai_compat";
+  const protocol = base ? base.protocol : defaultProto;
+  const initCaps = base?.capabilities
+    || (opts.presetKind ? [opts.presetKind] : protocolCapabilities[protocol] || ["text", "image", "audio", "review"]);
+  const title = m ? "编辑模型" : src ? `同平台添新模型（复用 ${src.provider_name}）` : "自助接入模型";
+  showModal(`<form data-form="model" data-id="${m ? m.id : ""}" data-clone-from="${src ? src.id : ""}" data-default-bind-role="${esc(opts.bindRoleId || "")}"><h2>${esc(title)}</h2><div class="tab-switch"><input type="hidden" name="access" id="model-access" value="${access}">${button("云端 API", "switch-model-access", access === "remote" ? "active" : "", 'data-access="remote"')}${button("本地模型 / Bionic / 系统语音", "switch-model-access", access === "local" ? "active" : "", 'data-access="local"')}</div><p class="row-note">云端 API 需 HTTPS；本地模型支持 Bionic / Ollama / LM Studio / 局域网私有地址（支持免密或可选 API Key）及本机 macOS 语音，所有密钥直存系统钥匙串。</p>${src ? `<div class="hint-box">${icon("info")}<span>已预填「${esc(src.name)}」的地址与协议；保持同一服务主机时，留空 API Key 即可安全复用其后台凭据，点“拉取可用模型”即可选择新模型 ID。</span></div>` : ""}<div class="field"><label>常用预设模板（点击一键填表）</label><div id="preset-buttons" class="preset-bar">${presetButtonsHtml(access)}</div></div><div class="field"><label for="model-protocol">接口协议</label><select name="protocol" id="model-protocol">${protocolOptionsHtml(access, protocol)}</select></div><div class="form-grid">${field("模型显示名称", "name", m ? m.name : "")}${field("供应商 / 本地平台", "provider_name", base?.provider_name || "")}<div id="model-endpoint-field" class="field wide">${field("服务地址（OpenAI 填至 /v1；媒体填提交地址）", "endpoint", base?.endpoint || "")}</div>${field("模型 ID / 音色名", "model", m ? m.model : "")}${field("分类标签", "category", base?.category || "通用")}</div><div class="discover-box"><div class="actions">${button("拉取可用模型", "discover-models", "small ghost", `data-id="${m ? m.id : ""}"`)}<span id="discover-status" class="muted">填好地址（若服务需鉴权先填 Key）后可自动获取可用模型点击即填</span></div><div id="discover-chips" class="chip-list"></div></div><div id="cloud-media-fields" class="cloud-media-fields" style="display:none"><div class="form-grid">${field("异步轮询地址（含 {task_id}）", "poll_endpoint", base?.poll_endpoint || "", "text", true)}${field("健康检查地址（可选）", "health_endpoint", base?.health_endpoint || "", "text", true)}${field("任务 ID 路径", "task_id_path", base?.task_id_path || "id")}${field("状态字段路径", "status_path", base?.status_path || "status")}${field("结果 URL 路径", "result_url_path", base?.result_url_path || "url")}${field("参考图字段名", "reference_field", base?.reference_field || "reference_image")}${field('自定义请求头 JSON（可选，如 {"X-DashScope-Async": "enable"}）', "extra_headers", base?.extra_headers && Object.keys(base.extra_headers).length ? JSON.stringify(base.extra_headers, null, 2) : "", "textarea", true)}</div></div><div class="field" id="model-key-field"><label for="model-key" id="model-key-label">API Key（直存 macOS 钥匙串，不落盘）</label><input id="model-key" name="key" type="password" autocomplete="new-password" placeholder="${m?.key_ready || src?.key_ready ? "已配置 / 可复用；留空则沿用原 Key" : "输入 API Key（支持探测后保存）"}"><div class="actions"><label class="check"><input type="checkbox" id="toggle-key">显示新输入的 Key</label>${m?.key_ready && m?.auth_mode === "keychain" ? button("删除钥匙串 Key", "delete-model-key", "small ghost", `data-id="${m.id}"`) : ""}</div></div><details id="model-key-ref-wrap" class="legacy-fields"><summary>高级：手动填写凭据引用（keychain:/env:，可选）</summary><div class="field"><label for="model-key-ref">凭据引用</label><input id="model-key-ref" name="key_ref" value="" placeholder="例如 env:BIONIC_API_KEY 或 env:DEEPSEEK_API_KEY；留空保持原引用"></div></details><fieldset class="model-capabilities"><legend>支持能力（自动匹配可绑定岗位）</legend>${["text", "image", "video", "audio", "review"].map((k) => `<label class="check"><input type="checkbox" name="capabilities" value="${k}" ${initCaps.includes(k) ? "checked" : ""}>${modelKinds[k]}</label>`).join("")}</fieldset>${!m && p ? `<div class="discover-box"><div class="form-grid"><div class="field"><label for="model-bind-role">保存后快捷绑定到当前项目岗位（可选）</label><select name="bind_role_id" id="model-bind-role"></select></div><div class="field field-align-end"><label class="check"><input type="checkbox" name="bind_api_mode" checked>绑定岗位时同步切换为 API 自动执行</label></div></div></div>` : ""}${field("用途与备注", "notes", base?.notes || "", "textarea", true)}<label class="check"><input type="checkbox" name="enabled" ${!m || m.enabled ? "checked" : ""}>启用此模型</label><div class="actions">${button("取消", "close-modal", "ghost")}${button("保存并测试连接", "save-and-test-model", "ghost")}<button class="primary" type="submit">保存模型</button></div></form>`);
   syncModelFormUI();
 }
 async function scanLocalModal() {
@@ -503,7 +573,7 @@ async function scanLocalModal() {
   const ollama = runtimeStatus?.ollama || {};
   const say = runtimeStatus?.macos_say || {};
   const existingModels = new Set(modelLibrary.map((m) => `${m.protocol}:${m.model}:${m.endpoint}`));
-  showModal(`<div class="detail-modal"><div class="lightbox-head"><div><h2>扫描本机可用模型</h2><p>免密钥直连本机 Ollama 模型与 macOS 系统配音音色。</p></div>${button("关闭", "close-modal", "ghost")}</div><h3>本机 Ollama（${ollama.running ? `在线 · ${ollama.models.length} 个` : ollama.installed ? "已安装但未启动，请先运行 ollama serve" : "未检测到"}）</h3><div class="chip-list">${ollama.models?.length ? ollama.models.map((name) => {
+  showModal(`<div class="detail-modal"><div class="lightbox-head"><div><h2>扫描本机与局域网模型</h2><p>支持探测 Bionic、LM Studio、Ollama、vLLM 等任意本地 OpenAI 兼容服务及 macOS 系统配音音色。</p></div>${button("关闭", "close-modal", "ghost")}</div><div class="discover-box"><h3>探测自定义本地服务（Bionic / LM Studio / 任意本地 /v1）</h3><div class="preset-bar scan-presets">${[["Bionic (默认端口)", "Bionic", "http://127.0.0.1/v1"], ["LM Studio (1234)", "LM Studio", "http://127.0.0.1:1234/v1"], ["Ollama (11434)", "Ollama", "http://127.0.0.1:11434/v1"], ["Open WebUI / 网关 (3000)", "本地网关", "http://127.0.0.1:3000/v1"], ["llama.cpp / vLLM (8080)", "本地推理", "http://127.0.0.1:8080/v1"]].map(([lbl, prov, url]) => button(lbl, "fill-scan-endpoint", "small ghost", `data-provider="${esc(prov)}" data-endpoint="${esc(url)}"`)).join("")}</div><div class="form-grid"><div class="field"><label for="scan-custom-provider">平台名</label><input id="scan-custom-provider" value="Bionic" placeholder="例如 Bionic / LM Studio"></div><div class="field"><label for="scan-custom-endpoint">本地服务地址（至 /v1）</label><input id="scan-custom-endpoint" value="http://127.0.0.1/v1" placeholder="http://127.0.0.1/v1 或 http://127.0.0.1:端口/v1"></div><div class="field wide"><label for="scan-custom-key">本地 API Key（可选，如 Bionic 开启鉴权则填写；仅用于探测并直存钥匙串）</label><input id="scan-custom-key" type="password" autocomplete="new-password" placeholder="免密服务留空即可"></div></div><div class="actions scan-actions">${button("探测并列出模型", "scan-custom-local", "small primary")}<span id="scan-custom-status" class="muted">点击上方快捷地址或填入自定义端口后探测</span></div><div id="scan-custom-chips" class="chip-list"></div></div><h3>本机 Ollama（${ollama.running ? `在线 · ${ollama.models.length} 个` : ollama.installed ? "已安装但未启动，请先运行 ollama serve" : "未检测到"}）</h3><div class="chip-list">${ollama.models?.length ? ollama.models.map((name) => {
     const added = existingModels.has(`openai_compat:${name}:${ollama.endpoint}`);
     return button(esc(name) + (added ? "（已接入）" : " · 一键接入"), "quick-add-local", added ? "small ghost" : "small primary", `data-kind="ollama" data-model="${esc(name)}" data-endpoint="${esc(ollama.endpoint)}" ${added ? "disabled" : ""}`);
   }).join("") : '<span class="muted">暂无可一键接入的 Ollama 模型。若需安装请运行 ollama pull qwen2.5:7b</span>'}</div><h3>macOS 系统语音配音（${say.ready ? `可用 · 前 ${say.voices.length} 个音色` : "不可用"}）</h3><div class="chip-list">${say.voices?.length ? say.voices.slice(0, 12).map((voice) => {
@@ -587,15 +657,16 @@ function tasks() {
   const summary = p.cost_summary || { confirmed: 0, unknown: 0, estimated: 0 };
   const hasUnknown = p.jobs.some((j) => j.status === "unknown_submit");
   const filtered = [...p.jobs].reverse().filter((j) =>
+    (!hideCancelledTasks || j.status !== "cancelled") &&
     (!taskFilter.shot || (j.shot_id || "__project__") === taskFilter.shot) &&
     (!taskFilter.kind || j.kind === taskFilter.kind) &&
     (!taskFilter.status || j.status === taskFilter.status)
   );
-  const filterActive = !!(taskFilter.shot || taskFilter.kind || taskFilter.status);
+  const filterActive = !!(hideCancelledTasks || taskFilter.shot || taskFilter.kind || taskFilter.status);
   const totalLabel = filterActive ? `显示 ${filtered.length} / 共 ${p.jobs.length} 个任务` : `${p.jobs.length} 个候选任务`;
   return `${head("任务中心", "批次固定条件，候选改变种子；失败只补做相关任务。", button(icon("download") + "导出任务 JSON", "tasks-export", "ghost") + button(icon("plus") + "建立批次", "batch", "primary"))}${notice("“待外部执行”未调用模型；“排队中/运行中”只出现在 API 岗位。实付、未知待核对、预估三态独立统计，排队和预估都不等于实际扣费。")}${hasUnknown ? notice("检测到“提交未知·需核实”任务：提交期间网络超时或服务中断，系统绝不自动重发以免重复扣费。请先核对供应商账单后再决定取消或新建补做。") : ""}<div class="stats cost-stats">${[["confirmed", "已确认实付", summary.confirmed, "good"], ["unknown", "未知待核对", summary.unknown, "warm"], ["estimated", "当前预估", summary.estimated, ""]].map(([key, label, cents, cls]) => `<div class="stat" data-cost-card="${key}"><div class="label">${label}</div><div class="value" data-cost-value="${key}">¥${money(cents / 100)}</div><span class="pill ${cls}">${label}</span></div>`).join("")}</div>${
     p.jobs.length
-      ? `<div class="task-filters"><select data-task-filter="shot" aria-label="按镜头筛选"><option value="">全部镜头</option><option value="__project__" ${taskFilter.shot === "__project__" ? "selected" : ""}>全片文本任务</option>${p.shots.map((s) => `<option value="${s.id}" ${taskFilter.shot === s.id ? "selected" : ""}>${esc(s.title)}</option>`).join("")}</select><select data-task-filter="kind" aria-label="按类型筛选"><option value="">全部类型</option>${Object.entries(kindNames).map(([k, label]) => `<option value="${k}" ${taskFilter.kind === k ? "selected" : ""}>${label}</option>`).join("")}</select><select data-task-filter="status" aria-label="按状态筛选"><option value="">全部状态</option>${Object.entries(statusNames).map(([k, label]) => `<option value="${k}" ${taskFilter.status === k ? "selected" : ""}>${label}</option>`).join("")}</select>${filterActive ? button("重置筛选", "reset-task-filter", "small ghost") : ""}</div><div class="panel"><div class="panel-head"><h2 data-job-total>${totalLabel}</h2><small>任务参数冻结 · 双模执行</small></div>${filtered.length ? `<div class="table-wrap"><table><thead><tr><th>镜头 / 批次</th><th>模型 / 种子</th><th>类型</th><th>费用状态</th><th>状态</th><th>操作</th></tr></thead><tbody>${filtered.map(taskRow).join("")}</tbody></table></div>` : '<div class="panel-pad"><p class="muted">当前筛选条件下没有匹配的任务。</p></div>'}</div>`
+      ? `<div class="task-filters"><select data-task-filter="shot" aria-label="按镜头筛选"><option value="">全部镜头</option><option value="__project__" ${taskFilter.shot === "__project__" ? "selected" : ""}>全片文本任务</option>${p.shots.map((s) => `<option value="${s.id}" ${taskFilter.shot === s.id ? "selected" : ""}>${esc(s.title)}</option>`).join("")}</select><select data-task-filter="kind" aria-label="按类型筛选"><option value="">全部类型</option>${Object.entries(kindNames).map(([k, label]) => `<option value="${k}" ${taskFilter.kind === k ? "selected" : ""}>${label}</option>`).join("")}</select><select data-task-filter="status" aria-label="按状态筛选"><option value="">全部状态</option>${Object.entries(statusNames).map(([k, label]) => `<option value="${k}" ${taskFilter.status === k ? "selected" : ""}>${label}</option>`).join("")}</select><label class="check task-hide-cancelled"><input type="checkbox" data-action="toggle-hide-cancelled" ${hideCancelledTasks ? "checked" : ""}>隐藏已取消</label>${filterActive ? button("重置筛选", "reset-task-filter", "small ghost") : ""}</div><div class="panel"><div class="panel-head"><h2 data-job-total>${totalLabel}</h2><small>任务参数冻结 · 双模执行</small></div>${filtered.length ? `<div class="table-wrap"><table><thead><tr><th>镜头 / 批次</th><th>模型 / 种子</th><th>类型</th><th>费用状态</th><th>状态</th><th>操作</th></tr></thead><tbody>${filtered.map(taskRow).join("")}</tbody></table></div>` : '<div class="panel-pad"><p class="muted">当前筛选条件下没有匹配的任务。</p></div>'}</div>`
       : empty("还没有生成任务", "先配置一个文本、图像、视频、配音或预检岗位，再为镜头建立任务。", button("配置模型岗位", "nav", "primary", 'data-view="models"'))
   }`;
 }
@@ -709,8 +780,17 @@ async function mutate(action, body = {}, success = "已保存") {
 }
 function showModal(html) {
   const d = $("#modal");
+  if (!d.dataset.boundClose) {
+    d.dataset.boundClose = "1";
+    d.addEventListener("close", () => {
+      lightboxAssetId = null;
+    });
+    d.addEventListener("click", (evt) => {
+      if (evt.target === d) d.close();
+    });
+  }
   d.innerHTML = html;
-  d.showModal();
+  if (!d.open) d.showModal();
   d.querySelector("input,select,button")?.focus();
 }
 function newProjectModal() {
@@ -728,7 +808,7 @@ function batchModal(id) {
   }
   const preferred = id ? "image" : shots.length ? "image" : "writer";
   showModal(
-    `<form data-form="batch"><h2>建立执行任务</h2><p>任务参数在此冻结。手动岗位导出后外部执行；API 岗位经付费确认后进入后台队列。</p><div class="field"><label for="batch-role">模型岗位</label><select name="role_id" id="batch-role">${roles.map((r) => `<option value="${r.id}" data-kind="${r.kind}" data-mode="${r.mode || "manual"}" ${r.id === preferred ? "selected" : ""}>${esc(r.name)} / ${esc(r.model || "未配置")} / ${r.mode === "api" ? "API" : "手动"}</option>`).join("")}</select></div><div class="field" data-batch-scope="shot"><label for="batch-shot">执行镜头</label><select name="shot_id" id="batch-shot">${shots.map((s) => `<option value="${s.id}" ${s.id === (id || selectedShot) ? "selected" : ""}>${esc(s.title)}</option>`).join("")}<option value="all">全部 ${shots.length} 个镜头</option></select></div><div class="form-grid" data-batch-scope="visual">${field("每镜头候选数（1～8）", "count", 2, "number")}${field("起始种子", "seed", 42, "number")}</div><div class="form-grid">${field("每个任务预估费用（¥）", "unit_cost", 0, "number", true)}</div><p class="row-note" data-batch-scope="visual">支持种子的岗位将使用连续种子；不支持的记为独立采样。</p><p class="row-note" data-batch-scope="text">文本任务按全片建立，任务包会带上任务书、脚本、输出格式和验收要求。</p><p class="row-note" data-batch-scope="review">预检任务引用已采用素材，不携带画幅、运镜等生成参数。</p><p class="row-note" data-batch-scope="audio">配音任务按镜头旁白建立，每次 1 条；macOS say 可零成本试音。</p><div id="batch-total-preview" class="hint-box"></div><div id="batch-budget" class="hint-box">正在读取全库单日额度…</div><p class="row-note">预计累计费用不得超过项目预算；API 批次还必须满足全库跨项目单日限额。</p><label class="check" id="batch-paid-confirm"><input type="checkbox" name="confirm_paid" value="1">我确认本次 API 批次的任务数、单价及单日预算，并同意提交</label><div class="actions">${button("取消", "close-modal", "ghost")}<button type="submit" class="primary">建立任务</button></div></form>`,
+    `<form data-form="batch"><h2>建立执行任务</h2><p>任务参数在此冻结。手动岗位导出后外部执行；API 岗位经付费确认后进入后台队列。</p><div class="field"><label for="batch-role">模型岗位</label><select name="role_id" id="batch-role">${roles.map((r) => `<option value="${r.id}" data-kind="${r.kind}" data-mode="${r.mode || "manual"}" data-configured="${r.model && r.model.trim() ? "1" : "0"}" ${r.id === preferred ? "selected" : ""}>${esc(r.name)} / ${esc(r.model || "未配置")} / ${r.mode === "api" ? "API" : "手动"}</option>`).join("")}</select></div><div id="batch-role-warning" class="hint-box" hidden></div><div class="field" data-batch-scope="shot"><label for="batch-shot">执行镜头</label><select name="shot_id" id="batch-shot">${shots.map((s) => `<option value="${s.id}" ${s.id === (id || selectedShot) ? "selected" : ""}>${esc(s.title)}</option>`).join("")}<option value="all">全部 ${shots.length} 个镜头</option></select></div><div class="form-grid" data-batch-scope="visual">${field("每镜头候选数（1～8）", "count", 2, "number")}${field("起始种子", "seed", 42, "number")}</div><div class="form-grid">${field("每个任务预估费用（¥）", "unit_cost", 0, "number", true)}</div><p class="row-note" data-batch-scope="visual">支持种子的岗位将使用连续种子；不支持的记为独立采样。</p><p class="row-note" data-batch-scope="text">文本任务按全片建立，任务包会带上任务书、脚本、输出格式和验收要求。</p><p class="row-note" data-batch-scope="review">预检任务引用已采用素材，不携带画幅、运镜等生成参数。</p><p class="row-note" data-batch-scope="audio">配音任务按镜头旁白建立，每次 1 条；macOS say 可零成本试音。</p><div id="batch-total-preview" class="hint-box"></div><div id="batch-budget" class="hint-box">正在读取全库单日额度…</div><p class="row-note">预计累计费用不得超过项目预算；API 批次还必须满足全库跨项目单日限额。</p><label class="check" id="batch-paid-confirm"><input type="checkbox" name="confirm_paid" value="1">我确认本次 API 批次的任务数、单价及单日预算，并同意提交</label><div class="actions">${button("取消", "close-modal", "ghost")}<button type="submit" class="primary">建立任务</button></div></form>`,
   );
   updateBatchScope();
   loadBatchBudget();
@@ -766,6 +846,15 @@ function updateBatchPreview() {
   preview.textContent = `本次预计：${totalJobs} 个任务 × ¥${money(unit)} = 预计 ¥${money(totalCost)}（${mode === "api" ? "API 自动队列" : "外部手动执行"} · 项目预算上限 ¥${money(p.brief.budget)}）`;
   const paidWrap = $("#batch-paid-confirm");
   if (paidWrap) paidWrap.hidden = mode !== "api";
+  const warn = $("#batch-role-warning");
+  if (warn) {
+    const opt = sel?.selectedOptions[0];
+    const configured = opt?.dataset.configured === "1";
+    warn.hidden = configured;
+    if (!configured && opt) {
+      warn.innerHTML = `${icon("info")}<span>当前岗位尚未配置模型，暂无法建立任务。</span>${button("立即接入 / 绑定模型", "open-models-from-modal", "small primary", `data-role="${esc(opt.value)}" data-kind="${esc(kind)}"`)}`;
+    }
+  }
 }
 function updateBatchScope() {
   const sel = $("#batch-role");
@@ -834,7 +923,17 @@ function findCandidate(assetId) {
 function lightboxModal(assetId) {
   const found = findCandidate(assetId);
   if (!found) return;
-  showModal(`<div class="lightbox"><div class="lightbox-head"><div><h2>${esc(found.asset.name)}</h2><p>${esc(found.shot.title)} · ${(found.asset.bytes / 1024 / 1024).toFixed(2)} MB · ${esc((found.asset.sha256 || "").slice(0, 16))}</p></div>${button("关闭", "close-modal", "ghost")}</div><div class="lightbox-media">${media(found.asset, true)}</div></div>`);
+  lightboxAssetId = assetId;
+  const siblings = found.shot.candidates.filter((a) => !a.archived || a.id === assetId);
+  const idx = siblings.findIndex((a) => a.id === assetId);
+  const prevId = idx > 0 ? siblings[idx - 1].id : "";
+  const nextId = idx >= 0 && idx + 1 < siblings.length ? siblings[idx + 1].id : "";
+  const navBtns = siblings.length > 1
+    ? button("← 上一个", "lightbox-nav", "small ghost", `data-id="${prevId}" ${prevId ? "" : "disabled"}`) +
+      `<span class="pill">${idx + 1} / ${siblings.length}</span>` +
+      button("下一个 →", "lightbox-nav", "small ghost", `data-id="${nextId}" ${nextId ? "" : "disabled"}`)
+    : "";
+  showModal(`<div class="lightbox"><div class="lightbox-head"><div><h2>${esc(found.asset.name)}</h2><p>${esc(found.shot.title)} · ${(found.asset.bytes / 1024 / 1024).toFixed(2)} MB · ${esc((found.asset.sha256 || "").slice(0, 16))}</p></div><div class="actions">${navBtns}${button("关闭", "close-modal", "ghost")}</div></div><div class="lightbox-media">${media(found.asset, true)}</div></div>`);
 }
 function toggleCompare(assetId) {
   if (compareIds.includes(assetId)) compareIds = compareIds.filter((id) => id !== assetId);
@@ -991,6 +1090,9 @@ document.addEventListener("click", async (e) => {
     case "lightbox":
       lightboxModal(el.dataset.id);
       break;
+    case "lightbox-nav":
+      if (el.dataset.id) lightboxModal(el.dataset.id);
+      break;
     case "compare-toggle":
       toggleCompare(el.dataset.id);
       break;
@@ -1145,6 +1247,82 @@ document.addEventListener("click", async (e) => {
     case "edit-model":
       if (canLeave()) modelModal(el.dataset.id);
       break;
+    case "clone-model":
+      if (canLeave()) modelModal(null, "remote", { cloneFromId: el.dataset.id });
+      break;
+    case "add-model-for-role":
+      if (canLeave()) {
+        const initAccess = el.dataset.kind === "audio" ? "local" : "remote";
+        modelModal(null, initAccess, { presetKind: el.dataset.kind, bindRoleId: el.dataset.role });
+      }
+      break;
+    case "open-models-from-modal":
+      $("#modal").close();
+      view = "models";
+      render();
+      modelModal(null, el.dataset.kind === "audio" ? "local" : "remote", { presetKind: el.dataset.kind, bindRoleId: el.dataset.role });
+      break;
+    case "reset-model-filter":
+      modelFilter = { access: "", capability: "", query: "" };
+      render();
+      break;
+    case "fill-scan-endpoint":
+      if ($("#scan-custom-provider")) $("#scan-custom-provider").value = el.dataset.provider || "";
+      if ($("#scan-custom-endpoint")) $("#scan-custom-endpoint").value = el.dataset.endpoint || "";
+      if ($("#scan-custom-status")) $("#scan-custom-status").textContent = "已填入快捷地址，点击“探测并列出模型”开始扫描";
+      break;
+    case "scan-custom-local": {
+      const endpoint = ($("#scan-custom-endpoint")?.value || "").trim();
+      const prov = ($("#scan-custom-provider")?.value || "").trim() || "本地模型";
+      const key = ($("#scan-custom-key")?.value || "").trim();
+      const statusEl = $("#scan-custom-status");
+      const chipsEl = $("#scan-custom-chips");
+      if (statusEl) statusEl.textContent = "正在探测本地服务并拉取模型列表…";
+      if (chipsEl) chipsEl.innerHTML = "";
+      try {
+        const res = await api("/api/models/discover", {
+          access: "local", protocol: "openai_compat", endpoint, key,
+        });
+        const list = res.models || [];
+        const existing = new Set(modelLibrary.map((m) => `${m.protocol}:${m.model}:${m.endpoint}`));
+        const cleanEp = endpoint.replace(/\/+$/, "");
+        if (statusEl) statusEl.textContent = `${res.message || "探测成功"}（${res.latency_ms || 0}ms）${res.hint ? " · " + res.hint : ""}`;
+        if (chipsEl) {
+          chipsEl.innerHTML = list.length
+            ? list.map((mid) => {
+                const added = existing.has(`openai_compat:${mid}:${cleanEp}`);
+                return button(esc(mid) + (added ? "（已接入）" : " · 一键接入"), "quick-add-custom-local", added ? "small ghost" : "small primary", `data-model="${esc(mid)}" data-provider="${esc(prov)}" data-endpoint="${esc(cleanEp)}" ${added ? "disabled" : ""}`);
+              }).join("")
+            : '<span class="muted">服务已连通但未返回模型清单，可通过“添加本地 / Bionic”手动填写模型 ID。</span>';
+        }
+      } catch (err) {
+        if (statusEl) statusEl.textContent = "探测失败：" + err.message;
+        toast(err.message, true);
+      }
+      break;
+    }
+    case "quick-add-custom-local": {
+      const modelId = el.dataset.model;
+      const prov = el.dataset.provider || "本地模型";
+      const endpoint = el.dataset.endpoint || "";
+      const key = ($("#scan-custom-key")?.value || "").trim();
+      try {
+        const payload = {
+          name: `${prov} · ${modelId}`, provider_name: prov, access: "local",
+          protocol: "openai_compat", endpoint, model: modelId,
+          capabilities: ["text", "review"], category: "本地模型", enabled: true,
+        };
+        if (key) payload.key = key;
+        await api("/api/models/create", payload);
+        await refreshModels();
+        el.disabled = true;
+        el.className = "small ghost";
+        el.textContent = `${modelId}（已接入）`;
+        render();
+        toast(`已接入本地模型：${prov} · ${modelId}`);
+      } catch (err) { toast(err.message, true); }
+      break;
+    }
     case "scan-local":
       if (canLeave()) await scanLocalModal();
       break;
@@ -1212,6 +1390,7 @@ document.addEventListener("click", async (e) => {
         const extraHeaders = v.protocol === "cloud_media" ? parseExtraHeaders(v.extra_headers) : undefined;
         const res = await api("/api/models/discover", {
           model_id: el.dataset.id || undefined,
+          clone_key_from: form.dataset.cloneFrom || undefined,
           access: v.access,
           protocol: v.protocol,
           endpoint: v.endpoint || "",
@@ -1321,6 +1500,23 @@ document.addEventListener("click", async (e) => {
       }
       break;
     }
+    case "save-all-roles": {
+      const roles = p.roles.map((role) => {
+        const form = document.querySelector(`form[data-form="role"][data-id="${role.id}"]`);
+        if (!form) return role;
+        return {
+          ...role,
+          model_id: form.querySelector('[name="model_id"]')?.value || "",
+          provider: form.querySelector(`[name="provider-${role.id}"]`)?.value || "",
+          model: form.querySelector(`[name="model-${role.id}"]`)?.value || "",
+          notes: form.querySelector(`[name="notes-${role.id}"]`)?.value || "",
+          mode: form.querySelector(`[name="mode-${role.id}"]`)?.value || "manual",
+          seed: !!form.querySelector('[name="seed"]')?.checked,
+        };
+      });
+      await mutate("roles_bulk", { roles }, "当前项目全部 6 个岗位已保存");
+      break;
+    }
     case "save-default-roles": {
       const roles = p.roles.map((role) => {
         const form = document.querySelector(`form[data-form="role"][data-id="${role.id}"]`);
@@ -1407,6 +1603,7 @@ document.addEventListener("click", async (e) => {
       break;
     case "reset-task-filter":
       taskFilter = { shot: "", kind: "", status: "" };
+      hideCancelledTasks = false;
       render();
       break;
     case "play-animatic":
@@ -1544,9 +1741,44 @@ document.addEventListener("change", async (e) => {
     $("#model-key").type = e.target.checked ? "text" : "password";
     return;
   }
-  if (e.target.id === "model-protocol") {
+  if (e.target.id === "model-protocol" || (e.target.name === "capabilities" && e.target.closest('form[data-form="model"]'))) {
     syncModelFormUI();
     return;
+  }
+  if (e.target.dataset.action === "quick-switch-project") {
+    const targetId = e.target.value;
+    if (targetId && p && targetId !== p.id) {
+      if (!canLeave()) {
+        e.target.value = p.id;
+        return;
+      }
+      dirty = false;
+      await openProject(targetId);
+    }
+    return;
+  }
+  if (e.target.dataset.modelFilter && e.target.dataset.modelFilter !== "query") {
+    modelFilter[e.target.dataset.modelFilter] = e.target.value;
+    render();
+    return;
+  }
+  if (e.target.dataset.action === "toggle-hide-cancelled") {
+    hideCancelledTasks = e.target.checked;
+    render();
+    return;
+  }
+  if (e.target.name === "model_id" && e.target.closest('form[data-form="role"]')) {
+    const roleForm = e.target.closest('form[data-form="role"]');
+    const rid = roleForm.dataset.id;
+    const legacy = roleForm.querySelector(".legacy-fields");
+    if (e.target.value) {
+      if (legacy) legacy.open = false;
+      const modeSel = roleForm.querySelector(`[name="mode-${rid}"]`);
+      if (modeSel && modeSel.value === "manual") {
+        modeSel.value = "api";
+        toast("已切换为 API 自动执行；点击“保存岗位”或“一键保存全部 6 岗位”生效");
+      }
+    }
   }
   if (e.target.dataset.action === "role-default") {
     try {
@@ -1591,6 +1823,11 @@ document.addEventListener("change", async (e) => {
   }
 });
 document.addEventListener("input", (e) => {
+  if (e.target.dataset.modelFilter === "query") {
+    modelFilter.query = e.target.value;
+    updateModelCardsDOM();
+    return;
+  }
   if (e.target.closest('form[data-form="batch"]')) {
     updateBatchPreview();
     return;
@@ -1599,18 +1836,23 @@ document.addEventListener("input", (e) => {
     dirty = true;
     e.target.closest("form").dataset.dirty = "true";
     if ($(".top-actions .save"))
-      $(".top-actions .save").textContent = "有未保存的修改";
+      $(".top-actions .save").textContent = "有未保存的修改 · Cmd+S 保存";
   }
 });
 async function submitModelForm(f, runTest = false) {
   const v = Object.fromEntries(new FormData(f));
+  const bindRoleId = !f.dataset.id ? (v.bind_role_id || "") : "";
+  const bindApiMode = v.bind_api_mode === "on";
   try {
     const payload = {
       ...v,
       id: f.dataset.id || undefined,
+      clone_key_from: !f.dataset.id && f.dataset.cloneFrom ? f.dataset.cloneFrom : undefined,
       capabilities: Array.from(f.querySelectorAll('[name="capabilities"]:checked')).map((x) => x.value),
       enabled: v.enabled === "on",
     };
+    delete payload.bind_role_id;
+    delete payload.bind_api_mode;
     if (payload.protocol === "cloud_media") {
       payload.extra_headers = parseExtraHeaders(v.extra_headers);
     } else {
@@ -1632,8 +1874,16 @@ async function submitModelForm(f, runTest = false) {
     }
     $("#modal").close();
     await refreshModels();
+    if (bindRoleId && saved?.model?.id && p) {
+      const boundOk = await mutate("role", {
+        role_id: bindRoleId,
+        model_id: saved.model.id,
+        mode: bindApiMode ? "api" : "manual",
+      }, null);
+      if (boundOk) testMsg += " · 已自动绑定至岗位";
+    }
     render();
-    toast((runTest ? "模型已保存" : "模型已保存") + testMsg, testErr);
+    toast("模型已保存" + testMsg, testErr);
   } catch (err) {
     toast(err.message, true);
   }
@@ -1795,8 +2045,34 @@ document.addEventListener("drop", async (e) => {
   await uploadFiles(e.dataTransfer.files, zone.dataset.sid, null, false, "candidate");
 });
 document.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+    const modalForm = $("#modal")?.open ? $('#modal form[data-form]') : null;
+    const pageForm = modalForm || document.querySelector('#page form[data-dirty="true"]') || document.querySelector('#page form[data-form]');
+    if (pageForm) {
+      e.preventDefault();
+      pageForm.requestSubmit();
+    }
+    return;
+  }
+  if ($("#modal")?.open && lightboxAssetId && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+    const found = findCandidate(lightboxAssetId);
+    if (found) {
+      const siblings = found.shot.candidates.filter((a) => !a.archived || a.id === lightboxAssetId);
+      const idx = siblings.findIndex((a) => a.id === lightboxAssetId);
+      const next = e.key === "ArrowLeft" ? siblings[idx - 1] : siblings[idx + 1];
+      if (next) {
+        e.preventDefault();
+        lightboxModal(next.id);
+      }
+    }
+    return;
+  }
   if (e.key === "Enter" && e.target.matches('article[data-action], [data-action="lightbox"]'))
     e.target.click();
+});
+$("#toast")?.addEventListener("click", () => {
+  clearTimeout(toastTimer);
+  $("#toast").className = "";
 });
 window.addEventListener("beforeunload", (e) => {
   if (dirty) {

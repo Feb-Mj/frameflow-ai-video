@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FrameFlow v0.3.2 — standalone local video workflow. Python standard library only."""
+"""FrameFlow v0.3.3 — standalone local video workflow. Python standard library only."""
 import argparse
 import copy
 from contextlib import contextmanager
@@ -33,7 +33,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("FRAMEFLOW_DATA_DIR", str(ROOT / "data"))).resolve()
-APP_VERSION = "0.3.2"
+APP_VERSION = "0.3.3"
 SCHEMA_VERSION = "2"
 LOCK = threading.RLock()
 CONFIG_PATH = ROOT / "config.local.json"
@@ -1920,8 +1920,14 @@ def redact_model_error(message):
     return redact_secret_text(message)
 
 
+def same_endpoint_origin(a, b):
+    pa, pb = urlparse(str(a or "")), urlparse(str(b or ""))
+    return bool(pa.scheme and pa.netloc and pa.scheme == pb.scheme and pa.netloc.lower() == pb.netloc.lower())
+
+
 def model_mutation(body, existing=None):
     payload = dict(body)
+    clone_from = text(payload.pop("clone_key_from", ""), 100) if payload.get("clone_key_from") else ""
     key = payload.pop("key", None)
     if key is not None and key != "":
         key = validate_model_key_format(key)
@@ -1934,6 +1940,20 @@ def model_mutation(body, existing=None):
         payload["key_ref"] = keychain_ref(model_id)
     elif target_protocol == "macos_say":
         payload["key_ref"] = ""
+    elif not existing and payload.get("key_ref") is None and clone_from:
+        source = find_model(clone_from, include_archived=True)
+        if not source or source.get("access") != target_access or not same_endpoint_origin(source.get("endpoint"), payload.get("endpoint")):
+            raise ValueError("仅允许在同一协议与同一服务主机下复用凭据；修改地址后请重新输入 API Key")
+        src_ref = source.get("key_ref", "")
+        if src_ref.startswith("env:"):
+            payload["key_ref"] = src_ref
+        elif src_ref.startswith("keychain:"):
+            cloned_secret = secret(src_ref)
+            if cloned_secret:
+                key = cloned_secret
+                payload["key_ref"] = keychain_ref(model_id)
+            elif target_access == "remote":
+                raise ValueError("源模型的钥匙串凭据不可用，请重新输入 API Key")
     elif existing and payload.get("key_ref") is None:
         if target_access == "local" and existing.get("access") == "remote":
             payload["key_ref"] = ""
@@ -1993,11 +2013,31 @@ def model_presets():
              "protocol": "openai_compat", "endpoint": "https://api.siliconflow.cn/v1",
              "model": "Qwen/Qwen2.5-7B-Instruct", "capabilities": ["text", "image", "audio", "review"],
              "category": "多能力聚合", "notes": "同一 Key 支持文本、图片、语音及视觉模型，可点击拉取列表。"},
+            {"id": "gemini_openai", "name": "Google Gemini（OpenAI 兼容）", "provider_name": "Google Gemini", "access": "remote",
+             "protocol": "openai_compat", "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai",
+             "model": "gemini-2.5-flash", "capabilities": ["text", "review"], "category": "文本/视觉",
+             "notes": "填写 Google AI Studio API Key，走官方 OpenAI 兼容接口，支持文本与多模态视觉预检。"},
+            {"id": "zhipu_glm", "name": "智谱 GLM（BigModel）", "provider_name": "智谱 AI", "access": "remote",
+             "protocol": "openai_compat", "endpoint": "https://open.bigmodel.cn/api/paas/v4",
+             "model": "glm-4-flash", "capabilities": ["text", "image", "review"], "category": "文本/生图/视觉",
+             "notes": "填写智谱开放平台 API Key，支持 GLM-4 编剧分镜与 GLM-4V 视觉预检。"},
+            {"id": "moonshot_kimi", "name": "月之暗面 Kimi（Moonshot）", "provider_name": "Moonshot AI", "access": "remote",
+             "protocol": "openai_compat", "endpoint": "https://api.moonshot.cn/v1",
+             "model": "moonshot-v1-8k", "capabilities": ["text"], "category": "编剧/分镜",
+             "notes": "填写 Moonshot API Key，可点击拉取全部 Kimi 可用模型。"},
+            {"id": "minimax_openai", "name": "MiniMax（海螺开放平台）", "provider_name": "MiniMax", "access": "remote",
+             "protocol": "openai_compat", "endpoint": "https://api.minimax.chat/v1",
+             "model": "MiniMax-Text-01", "capabilities": ["text", "audio"], "category": "文本/配音",
+             "notes": "填写 MiniMax API Key，可按需修改为最新开放模型 ID。"},
+            {"id": "openrouter", "name": "OpenRouter 多模型聚合", "provider_name": "OpenRouter", "access": "remote",
+             "protocol": "openai_compat", "endpoint": "https://openrouter.ai/api/v1",
+             "model": "google/gemini-2.5-flash", "capabilities": ["text", "review"], "category": "聚合网关",
+             "notes": "一个 Key 聚合多家主流大模型，支持一键拉取全部可用模型 ID。"},
             {"id": "openai_custom", "name": "OpenAI / 通用聚合站", "provider_name": "OpenAI 兼容站", "access": "remote",
              "protocol": "openai_compat", "endpoint": "https://api.openai.com/v1",
              "model": "gpt-4o-mini", "capabilities": ["text", "image", "audio", "review"],
-             "category": "通用", "notes": "填写任意支持 /v1 的 HTTPS 服务地址。"},
-            {"id": "dashscope_wanx", "name": "阿里云百炼 · 万相异步生图/视频", "provider_name": "阿里云百炼",
+             "category": "通用", "notes": "填写任意支持 /v1 的 HTTPS 服务地址（含自建中转站）。"},
+            {"id": "dashscope_wanx", "name": "阿里云百炼 · 万相异步视频", "provider_name": "阿里云百炼",
              "access": "remote", "protocol": "cloud_media",
              "endpoint": "https://dashscope.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis",
              "poll_endpoint": "https://dashscope.aliyuncs.com/api/v1/tasks/{task_id}",
@@ -2006,7 +2046,16 @@ def model_presets():
              "extra_headers": {"X-DashScope-Async": "enable"},
              "model": "wanx2.1-i2v-turbo", "capabilities": ["video"], "category": "动态镜头",
              "notes": "已预填 X-DashScope-Async 请求头与响应路径；请核对阿里云百炼最新接口字段与已开通模型 ID。"},
-            {"id": "cloud_video_async", "name": "自定义异步图/视频 API（cloud_media）", "provider_name": "云端异步媒体",
+            {"id": "dashscope_wanx_img", "name": "阿里云百炼 · 万相异步生图", "provider_name": "阿里云百炼",
+             "access": "remote", "protocol": "cloud_media",
+             "endpoint": "https://dashscope.aliyuncs.com/api/v1/services/aigc/text2image/image-synthesis",
+             "poll_endpoint": "https://dashscope.aliyuncs.com/api/v1/tasks/{task_id}",
+             "health_endpoint": "", "task_id_path": "output.task_id", "status_path": "output.task_status",
+             "result_url_path": "output.results.0.url", "reference_field": "ref_img",
+             "extra_headers": {"X-DashScope-Async": "enable"},
+             "model": "wanx2.1-t2i-turbo", "capabilities": ["image"], "category": "关键帧生图",
+             "notes": "已预填百炼异步生图路径与请求头；请按账号已开通的万相生图模型 ID 核对。"},
+            {"id": "cloud_video_async", "name": "自定义异步图/视频 API（可灵/即梦/Seedance）", "provider_name": "云端异步媒体",
              "access": "remote", "protocol": "cloud_media",
              "endpoint": "",
              "poll_endpoint": "",
@@ -2017,29 +2066,38 @@ def model_presets():
              "notes": "请按厂商文档填写真实 HTTPS 提交地址（如 https://api.xxx.com/v1/videos/generations）和含 {task_id} 的轮询地址（如 https://api.xxx.com/v1/videos/tasks/{task_id}）。"},
         ],
         "local": [
+            {"id": "bionic", "name": "Bionic / BionicGPT 本地服务", "provider_name": "Bionic", "access": "local",
+             "protocol": "openai_compat", "endpoint": "http://127.0.0.1/v1",
+             "model": "", "capabilities": ["text", "review"], "category": "本地模型",
+             "notes": "支持 Bionic / BionicGPT 本地 OpenAI 兼容网关（默认 http://127.0.0.1/v1，如使用自定义端口请改为 http://127.0.0.1:<端口>/v1）。若 Bionic 开启了鉴权，直接在下方填 API Key（可选，直存系统钥匙串）后再点「拉取可用模型」。"},
             {"id": "ollama", "name": "Ollama 本机服务", "provider_name": "Ollama", "access": "local",
              "protocol": "openai_compat", "endpoint": "http://127.0.0.1:11434/v1",
              "model": "", "capabilities": ["text", "review"], "category": "本地模型",
              "notes": "免 Key；请先确保本机已运行 ollama serve 并拉取至少一个模型。"},
-            {"id": "lm_studio", "name": "LM Studio", "provider_name": "LM Studio", "access": "local",
+            {"id": "lm_studio", "name": "LM Studio / LM Studio Bionic", "provider_name": "LM Studio", "access": "local",
              "protocol": "openai_compat", "endpoint": "http://127.0.0.1:1234/v1",
              "model": "", "capabilities": ["text", "review"], "category": "本地模型",
-             "notes": "开启 LM Studio Local Server 后可直接拉取已加载模型。"},
-            {"id": "lan_openai", "name": "llama.cpp / vLLM / 局域网 GPU", "provider_name": "局域网本地服务", "access": "local",
+             "notes": "开启 LM Studio Local Server（默认 1234 端口）后可直接拉取已加载模型。"},
+            {"id": "open_webui", "name": "Open WebUI / One-API / 本地网关", "provider_name": "本地聚合网关", "access": "local",
+             "protocol": "openai_compat", "endpoint": "http://127.0.0.1:3000/v1",
+             "model": "", "capabilities": ["text", "image", "audio", "review"], "category": "本地聚合",
+             "notes": "支持本机或局域网 One-API / New-API / Open WebUI / LiteLLM（Open WebUI 路径通常为 /api）；可在下方填写本地 API Key。"},
+            {"id": "lan_openai", "name": "llama.cpp / vLLM / MLX-LM / 局域网 GPU", "provider_name": "局域网本地服务", "access": "local",
              "protocol": "openai_compat", "endpoint": "http://127.0.0.1:8080/v1",
              "model": "", "capabilities": ["text", "image", "audio", "review"], "category": "本地/局域网",
-             "notes": "支持 127.0.0.1、localhost 及局域网私有 IP（如 http://192.168.x.x:8000/v1）。"},
+             "notes": "支持 127.0.0.1、localhost 及局域网私有 IP（如 http://192.168.x.x:8000/v1），可选填本地 API Key。"},
             {"id": "macos_say", "name": "macOS 系统内置配音（零成本）", "provider_name": "macOS 系统语音", "access": "local",
              "protocol": "macos_say", "endpoint": "",
              "model": "Tingting", "capabilities": ["audio"], "category": "本机配音",
              "notes": "免地址免 Key，直接调用系统 say + afconvert 合成中文旁白 WAV，可点扫描音色。"},
-            {"id": "local_media", "name": "本地异步媒体/ComfyUI 网关", "provider_name": "本地媒体服务", "access": "local",
+            {"id": "local_media", "name": "本地异步媒体 / ComfyUI 网关", "provider_name": "本地媒体服务", "access": "local",
              "protocol": "cloud_media", "endpoint": "http://127.0.0.1:8188/submit",
              "poll_endpoint": "http://127.0.0.1:8188/tasks/{task_id}",
              "health_endpoint": "", "task_id_path": "id", "status_path": "status",
              "result_url_path": "url", "reference_field": "reference_image",
+             "extra_headers": {},
              "model": "default", "capabilities": ["image", "video", "audio"], "category": "本地媒体",
-             "notes": "本机或局域网私有地址免 Key；适合本地 ComfyUI/TTS HTTP 包装网关。"},
+             "notes": "本机或局域网私有地址免 Key（也支持可选 API Key）；适合本地 ComfyUI/TTS HTTP 包装网关。"},
         ],
     }
 
@@ -2048,10 +2106,16 @@ def _discover_hint(message, endpoint, protocol):
     msg = str(message)
     if "11434" in endpoint and ("Connection refused" in msg or "网络不可用" in msg):
         return "本机 Ollama 似乎尚未启动，请在终端执行 ollama serve 或打开 Ollama 客户端后重试。"
+    if "1234" in endpoint and ("Connection refused" in msg or "网络不可用" in msg):
+        return "请确认 LM Studio 已开启 Local Server（默认 1234 端口）并加载模型。"
+    if ("Connection refused" in msg or "网络不可用" in msg) and endpoint.startswith("http://"):
+        return "请确认本地模型服务（如 Bionic / Open WebUI / vLLM）已启动，并核对端口号与 /v1 路径。"
     if "HTTP 401" in msg or "HTTP 403" in msg or "凭据未就绪" in msg:
+        if endpoint.startswith("http://"):
+            return "本地服务返回未授权；如 Bionic / Open WebUI / vLLM 开启了鉴权，请在下方填写 API Key 后重试。"
         return "请检查 API Key 是否正确、未过期，并确认账户已开通对应模型权限。"
     if "HTTP 404" in msg and protocol == "openai_compat":
-        return "请核对服务地址末尾是否包含 /v1（如 https://api.deepseek.com/v1）。"
+        return "请核对服务地址末尾是否包含 /v1（如 https://api.deepseek.com/v1 或 http://127.0.0.1/v1）。"
     if "尚未安装任何模型" in msg:
         return "请先执行 ollama pull <模型名>（如 ollama pull qwen2.5:7b）后再连接。"
     return ""
@@ -2062,6 +2126,7 @@ def discover_models(body):
     protocol = body.get("protocol", "openai_compat")
     model_capabilities(protocol)
     existing = find_model(text(body.get("model_id", ""), 100), include_archived=True) if body.get("model_id") else None
+    clone_from = text(body.get("clone_key_from", ""), 100) if body.get("clone_key_from") else ""
     endpoint = validate_model_endpoint(body.get("endpoint", (existing or {}).get("endpoint", "")), access, protocol)
     cfg = {"endpoint": endpoint, "model": text(body.get("model", ""), 200), "key_ref": ""}
     ephemeral_key = body.get("key")
@@ -2076,6 +2141,10 @@ def discover_models(body):
             cfg["key_ref"] = ref
         elif existing:
             cfg["key_ref"] = existing.get("key_ref", "")
+        elif clone_from:
+            source = find_model(clone_from, include_archived=True)
+            if source and source.get("access") == access and same_endpoint_origin(source.get("endpoint"), endpoint):
+                cfg["key_ref"] = source.get("key_ref", "")
     if protocol == "cloud_media":
         poll_raw = text(body.get("poll_endpoint", (existing or {}).get("poll_endpoint", "")), 2000)
         health_raw = text(body.get("health_endpoint", (existing or {}).get("health_endpoint", "")), 2000)
