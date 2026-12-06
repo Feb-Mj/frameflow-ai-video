@@ -193,3 +193,33 @@
 | 2026-12-06 18:01 | 临时 | _tmp/py39-final.log、_tmp/py313-final.log | 双Python最终回归日志（各约25KB），非用户数据 |
 | 2026-12-06 18:01 | 验证 | web/app.js | 浏览器实测总览、任务书、候选BGM/归档开关、任务中心三态卡片，页面无脚本错误 |
 | 2026-12-06 18:02 | 版本 | Git v0.2.0 | --release打包完成，保留v0.1.1-baseline与v0.2.0；未推送GitHub |
+| 2026-12-06 21:12 | 修改 | server.py | v0.3.0全局模型库settings存储、模型CRUD/测试/默认/钥匙串API、岗位model_id绑定、任务provider_snapshot、旧provider兼容、导出脱敏 |
+| 2026-12-06 21:12 | 修改 | worker.py | 改按任务快照解析provider；attempts为空时按0处理，避免旧任务循环异常 |
+| 2026-12-06 21:12 | 修改 | providers/base.py | 凭据与网络错误统一脱敏，禁止Key/Authorization泄露 |
+| 2026-12-06 21:12 | 修改 | providers/openai_compat.py | 增加OpenAI兼容语音、合法请求参数、端点/模型校验和连接错误分类 |
+| 2026-12-06 21:12 | 修改 | web/app.js | 模型库管理、远程/本地动态表单、Key显示隐藏、测试/编辑/归档、默认模型、岗位模型选择、版本0.3.0 |
+| 2026-12-06 21:12 | 修改 | web/style.css | 模型卡片、能力字段组和模型弹窗样式，沿用现有设计 |
+| 2026-12-06 21:12 | 修改 | test_workflow.py | 新增真实本地HTTP模型调用与模型库安全/能力/删除保护用例，共22个 |
+| 2026-12-06 21:12 | 修改 | 使用说明.md | 增加v0.3.0模型添加、本地预设、钥匙串、测试、默认与岗位绑定说明 |
+| 2026-12-06 21:12 | 修改 | AI接手说明.md | 基线升v0.3.0，补模型库数据结构、API与调用兼容说明 |
+| 2026-12-06 21:12 | 修改 | 迭代升级说明.md | 增加v0.3.0模型自主接入路线，schema保持2 |
+| 2026-12-06 21:12 | 修改 | 待完成与后续执行清单.md | 新增v0.3.0完成项与云端/Git待验收边界 |
+| 2026-12-06 21:12 | 清理 | ../.trae/documents/model-management-refactor.md 及空目录 | 规划文件在方案批准后删除，避免触发外层白名单；内容已落实到代码和既有文档 |
+| 2026-12-06 21:12 | 验证 | test_workflow.py、web/app.js | 22个隔离回归通过；--guard、node --check通过；侧边浏览器验证模型页、动态本地表单与预设；未访问真实data |
+| 2026-12-06 21:15 | 验证 | macOS 系统钥匙串 | 临时测试项写入/读取成功并立即删除；无测试Key或临时钥匙串残留；实际用户模型Key未写入 |
+| 2026-12-06 21:24 | 验证 | test_workflow.py、server.py、worker.py、providers/、web/app.js | 完成v0.3.0(72c9d00)逐行代码审查与22项隔离回归、--guard验证；检出B1-B12缺陷与模型接入断点 |
+| 2026-12-06 21:24 | 修改 | 待完成与后续执行清单.md | 补充v0.3.0深度审查缺陷清单(B1-B12)与M6(v0.3.1)自助式云端API及本地模型全协议接入方案 |
+| 2026-12-06 21:24 | 修改 | AI接手说明.md | 更新v0.3.0审查基线、M6-1至M6-5执行顺序、新增接口规划与可直接复制的M6开工提示词 |
+| 2026-12-06 21:24 | 修改 | 迭代升级说明.md | 新增v0.3.1(M6)演进路线与v0.3.0审查收口重点，保持schema_version=2 |
+| 2026-12-06 21:41 | 修改 | providers/base.py | 新增PreSubmitError、is_local_or_lan_host、detect_media_format、resolve_key，加强sk-裸密钥脱敏 |
+| 2026-12-06 21:41 | 修改 | providers/openai_compat.py | 修复模型优先级(job优先)、新增list_models与Ollama前缀/api/tags支持、空模型校验防假通过与真实格式探测 |
+| 2026-12-06 21:41 | 修改 | providers/cloud_media.py | 支持本地/局域网免Key、统一endpoint兼容、缺失地址PreSubmitError、透传seed/ratio、下载异常脱敏与格式探测 |
+| 2026-12-06 21:41 | 修改 | providers/macos_say.py | 新增list_models扫描系统音色(中文置顶)，兼容Tingting及带括号本地化音色名校验 |
+| 2026-12-06 21:41 | 修改 | worker.py | 拆分PreSubmitError(直接failed记0元)与unknown_submit，轮询/提交错误统一脱敏 |
+| 2026-12-06 21:41 | 修改 | server.py | 升v0.3.1；修Keychain原子校验与ID一致、放行cloud_media/macos_say与局域网、增restore/presets/discover/runtime/limits、修原子入库/assets并发upsert/review预算/过时文案 |
+| 2026-12-06 21:41 | 修改 | web/app.js、web/style.css | 升级自助式云端API与本地模型接入中心(双标签/预设/拉取模型/本机扫描/6岗位默认条/预算设置)、修重复id/默认丢绑/按钮多选与过时文案 |
+| 2026-12-06 21:41 | 修改 | test_workflow.py | 新增3组M6全覆盖隔离回归(共25项)与前端契约断言 |
+| 2026-12-06 21:41 | 修改 | 使用说明.md、待完成与后续执行清单.md、AI接手说明.md、迭代升级说明.md | 勾选M6全部完成并更新v0.3.1用户自助添模型/API操作手册、基线及接手提示词 |
+| 2026-12-06 21:41 | 验证 | test_workflow.py | 25项隔离回归全部通过(7.37s，含真实macos_say合成WAV与Mock异步视频队列)；--guard通过；jsc语法校验待执行 |
+| 2026-12-06 21:42 | 验证 | web/app.js | macOS JavaScriptCore(jsc)语法校验通过(rc=0) |
+| 2026-12-06 21:42 | 版本 | Git v0.3.1 | 准备执行--release v0.3.1打包本地最近3个版本(v0.1.1-baseline、v0.2.0、v0.3.1)，不自动推送GitHub |

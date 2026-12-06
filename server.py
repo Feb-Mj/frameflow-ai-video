@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FrameFlow v0.2.0 — standalone local video workflow. Python standard library only."""
+"""FrameFlow v0.3.1 — standalone local video workflow. Python standard library only."""
 import argparse
 import copy
 from contextlib import contextmanager
@@ -33,7 +33,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("FRAMEFLOW_DATA_DIR", str(ROOT / "data"))).resolve()
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.1"
 SCHEMA_VERSION = "2"
 LOCK = threading.RLock()
 CONFIG_PATH = ROOT / "config.local.json"
@@ -42,10 +42,30 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 try:
     from providers import build as build_provider
+    from providers.base import (
+        ProviderError,
+        detect_media_format,
+        is_local_or_lan_host,
+        redact_secret_text,
+        secret,
+    )
     from worker import Worker
 except ImportError:
     build_provider = None
+    ProviderError = RuntimeError
     Worker = None
+
+    def is_local_or_lan_host(host):
+        return host in ("127.0.0.1", "localhost", "::1")
+
+    def redact_secret_text(message):
+        return str(message)[:500]
+
+    def detect_media_format(content, content_type="", default_ext=".bin", default_mime="application/octet-stream"):
+        return default_ext, default_mime
+
+    def secret(ref):
+        return ""
 STAGES = ["brief", "script", "storyboard", "assets", "assembly", "review"]
 STAGE_NAMES = ["任务书", "脚本定稿", "分镜确认", "素材采用", "剪辑交接", "成片审核"]
 NO_REV_ACTIONS = {"batch", "job_status", "candidate", "job_text_result",
@@ -191,6 +211,263 @@ def load_config():
         raise RuntimeError(f"config.local.json 无法读取：{error}")
 
 
+def validate_model_endpoint(endpoint, access, protocol="openai_compat", allow_placeholder=False):
+    if access not in ("local", "remote"):
+        raise ValueError("模型接入类型必须是本地或远程")
+    if protocol == "macos_say":
+        if access != "local":
+            raise ValueError("macOS 系统语音只能设置为本地模型")
+        return ""
+    value = text(endpoint, 2000).rstrip("/")
+    check_value = value.replace("{task_id}", "task_id") if allow_placeholder else value
+    parsed = urlparse(check_value)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("服务地址必须是完整的 http/https URL")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("服务地址不能包含账号、密码、查询参数或片段")
+    if access == "local" and not is_local_or_lan_host(parsed.hostname):
+        raise ValueError("本地模型仅支持 127.0.0.1/localhost 或局域网私有地址（如 192.168.x.x）")
+    if access == "remote" and parsed.scheme != "https":
+        raise ValueError("远程 API 必须使用 HTTPS，防止凭据明文传输")
+    return value
+
+
+def model_capabilities(protocol):
+    table = {
+        "openai_compat": ["text", "image", "audio", "review"],
+        "cloud_media": ["image", "video", "audio"],
+        "macos_say": ["audio"],
+    }
+    if protocol not in table:
+        raise ValueError("不支持的模型协议；仅支持 openai_compat、cloud_media 或 macos_say")
+    return list(table[protocol])
+
+
+def keychain_ref(model_id):
+    return "keychain:" + model_id + "/frameflow"
+
+
+def validate_model_key_format(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("API Key 不能为空")
+    if len(value) > 8192 or "\n" in value or "\r" in value:
+        raise ValueError("API Key 格式不正确")
+    return value.strip()
+
+
+def write_model_key(model_id, value):
+    validate_model_key_format(value)
+    result = subprocess.run(
+        ["/usr/bin/security", "add-generic-password", "-a", model_id,
+         "-s", "frameflow", "-U", "-w", value],
+        capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError("写入系统钥匙串失败，请检查钥匙串权限；配置未保存")
+
+
+def delete_model_key(model_id):
+    subprocess.run(
+        ["/usr/bin/security", "delete-generic-password", "-a", model_id, "-s", "frameflow"],
+        capture_output=True, text=True, check=False)
+
+
+def model_key_ready(model):
+    if model.get("protocol") == "macos_say":
+        return True
+    ref = model.get("key_ref", "")
+    if not ref and model.get("access") == "local":
+        return True
+    return bool(secret(ref))
+
+
+def public_model(model):
+    item = copy.deepcopy(model)
+    ref = model.get("key_ref", "")
+    item.pop("key_ref", None)
+    item["auth_mode"] = "keychain" if ref.startswith("keychain:") else "env" if ref.startswith("env:") else "none"
+    if ref.startswith("env:"):
+        item["env_var"] = ref[4:]
+    item["key_ready"] = model_key_ready(model)
+    item["connection_label"] = {"connected": "最近测试成功", "failed": "最近测试失败",
+                                "untested": "未测试"}.get(model.get("connection_status", "untested"), "未测试")
+    return item
+
+
+def load_models(include_archived=False):
+    try:
+        with connect() as db:
+            row = db.execute("SELECT value FROM settings WHERE key='model_library'").fetchone()
+        models = json.loads(row[0]) if row else []
+        if not isinstance(models, list):
+            raise ValueError("模型库格式损坏")
+    except (sqlite3.Error, ValueError, TypeError):
+        models = []
+    return [m for m in models if include_archived or not m.get("archived_at")]
+
+
+def save_models(models):
+    write_setting("model_library", json.dumps(models, ensure_ascii=False))
+
+
+def load_model_defaults():
+    try:
+        with connect() as db:
+            row = db.execute("SELECT value FROM settings WHERE key='model_defaults'").fetchone()
+        defaults = json.loads(row[0]) if row else {}
+        return defaults if isinstance(defaults, dict) else {}
+    except (sqlite3.Error, ValueError, TypeError):
+        return {}
+
+
+def model_references(model_id):
+    references = []
+    with connect() as db:
+        projects = [json.loads(row[0]) for row in db.execute("SELECT document FROM projects")]
+        jobs = [json.loads(row[0]) for row in db.execute("SELECT document FROM jobs")]
+    for project in projects:
+        for role in project.get("roles", []):
+            if role.get("model_id") == model_id:
+                references.append("岗位：" + role.get("name", role.get("id", "")))
+    for job in jobs:
+        if job.get("model_id") == model_id and job.get("status") not in ("completed", "failed", "cancelled"):
+            references.append("未终结任务：" + job["id"])
+    return references
+
+
+def apply_model_defaults(roles):
+    defaults = load_model_defaults()
+    for role in roles:
+        model_id = defaults.get(role["id"])
+        if not model_id:
+            continue
+        model = find_model(model_id)
+        if model and model.get("enabled") and role.get("kind") in model.get("capabilities", []):
+            role.update(model_id=model_id, provider=model["provider_name"], model=model["model"])
+    return roles
+
+
+def find_model(model_id, models=None, include_archived=False):
+    return next((m for m in (models if models is not None else load_models(True))
+                 if m["id"] == model_id and (include_archived or not m.get("archived_at"))), None)
+
+
+def validate_model_payload(body, existing=None, model_id=None, has_new_key=False):
+    access = body.get("access", (existing or {}).get("access", "remote"))
+    protocol = body.get("protocol", (existing or {}).get("protocol", "openai_compat"))
+    capabilities = model_capabilities(protocol)
+    requested = body.get("capabilities", (existing or {}).get("capabilities", capabilities))
+    if not isinstance(requested, list) or not requested or len(requested) != len(set(requested)):
+        raise ValueError("模型能力必须是不重复的非空列表")
+    if any(kind not in capabilities for kind in requested):
+        raise ValueError("所选能力超出当前协议支持范围")
+    resolved_id = model_id or (existing or {}).get("id") or uid("model")
+    provider_name = text(body.get("provider_name", (existing or {}).get("provider_name", "")), 100)
+    model_name = text(body.get("model", (existing or {}).get("model", "")), 200)
+    name = text(body.get("name", (existing or {}).get("name", "")), 100)
+    if protocol == "macos_say":
+        access = "local"
+        provider_name = provider_name or "macOS 系统语音"
+        model_name = model_name or "Tingting"
+        name = name or f"macOS 语音 · {model_name}"
+        endpoint = ""
+    else:
+        endpoint = validate_model_endpoint(body.get("endpoint", (existing or {}).get("endpoint", "")), access, protocol)
+    model = {
+        "id": resolved_id,
+        "name": name,
+        "provider_name": provider_name,
+        "access": access,
+        "protocol": protocol,
+        "endpoint": endpoint,
+        "model": model_name,
+        "capabilities": requested,
+        "category": text(body.get("category", (existing or {}).get("category", "通用")), 50) or "通用",
+        "notes": text(body.get("notes", (existing or {}).get("notes", "")), 5000),
+        "enabled": bool(body.get("enabled", (existing or {}).get("enabled", True))),
+        "created_at": (existing or {}).get("created_at", now()),
+        "updated_at": now(), "archived_at": (existing or {}).get("archived_at"),
+        "connection_status": (existing or {}).get("connection_status", "untested"),
+        "last_tested_at": (existing or {}).get("last_tested_at"),
+        "last_error": (existing or {}).get("last_error", ""),
+        "key_ref": "" if protocol == "macos_say" else (existing or {}).get("key_ref", ""),
+    }
+    if protocol == "cloud_media":
+        poll_raw = text(body.get("poll_endpoint", (existing or {}).get("poll_endpoint", "")), 2000)
+        poll_endpoint = validate_model_endpoint(poll_raw, access, protocol, allow_placeholder=True) if poll_raw else ""
+        if "video" in requested and not poll_endpoint:
+            raise ValueError("异步视频模型必须填写轮询地址（如 https://.../tasks/{task_id}）")
+        health_raw = text(body.get("health_endpoint", (existing or {}).get("health_endpoint", "")), 2000)
+        health_endpoint = validate_model_endpoint(health_raw, access, protocol) if health_raw else ""
+        model.update({
+            "poll_endpoint": poll_endpoint,
+            "health_endpoint": health_endpoint,
+            "task_id_path": text(body.get("task_id_path", (existing or {}).get("task_id_path", "id")), 200) or "id",
+            "status_path": text(body.get("status_path", (existing or {}).get("status_path", "status")), 200) or "status",
+            "result_url_path": text(body.get("result_url_path", (existing or {}).get("result_url_path", "url")), 200) or "url",
+            "reference_field": text(body.get("reference_field", (existing or {}).get("reference_field", "reference_image")), 100) or "reference_image",
+        })
+    if not model["name"] or not model["model"] or not model["provider_name"]:
+        raise ValueError("模型名称、供应商/平台和模型 ID 均为必填")
+    ref = body.get("key_ref")
+    if ref is not None and protocol != "macos_say":
+        ref = text(ref, 500)
+        if ref and (not ref.startswith(("keychain:", "env:")) or not ref.split(":", 1)[1]):
+            raise ValueError("凭据引用必须以 keychain: 或 env: 开头")
+        model["key_ref"] = ref
+    if model["access"] == "remote":
+        if not has_new_key and not model["key_ref"]:
+            raise ValueError("远程模型需要输入 API Key 或填写 keychain:/env: 凭据引用")
+        if model["key_ref"].startswith("keychain:") and not has_new_key and not secret(model["key_ref"]):
+            raise ValueError("未在系统钥匙串找到对应凭据，请直接输入 API Key 或先执行 --set-key")
+        if model["key_ref"].startswith("keychain:") and model["endpoint"].startswith("http:"):
+            raise ValueError("远程 HTTP 不得携带凭据")
+    params = body.get("request_params", (existing or {}).get("request_params", {}))
+    allowed = {"temperature", "max_tokens", "max_completion_tokens", "response_format",
+               "size", "voice", "speed", "aspect_ratio", "resolution", "duration"}
+    if not isinstance(params, dict) or any(k not in allowed for k in params):
+        raise ValueError("请求参数仅支持预定义的生成参数")
+    model["request_params"] = params
+    reset_keys = ("endpoint", "model", "key_ref", "protocol", "poll_endpoint",
+                  "health_endpoint", "task_id_path", "status_path", "result_url_path", "reference_field")
+    if has_new_key or (existing and any(model.get(k) != existing.get(k) for k in reset_keys)):
+        model.update(connection_status="untested", last_tested_at=None, last_error="")
+    return model
+
+
+def model_config(model):
+    protocol = model.get("protocol", "openai_compat")
+    if protocol == "macos_say":
+        return {"voice": model["model"], "model": model["model"]}
+    cfg = {"endpoint": model.get("endpoint", ""), "model": model["model"],
+           "key_ref": model.get("key_ref", ""), "request_params": model.get("request_params", {})}
+    if protocol == "cloud_media":
+        cfg.update({
+            "submit_endpoint": model.get("endpoint", ""),
+            "image_endpoint": model.get("endpoint", ""),
+            "video_endpoint": model.get("endpoint", ""),
+            "tts_endpoint": model.get("endpoint", ""),
+            "poll_endpoint": model.get("poll_endpoint", ""),
+            "health_endpoint": model.get("health_endpoint", ""),
+            "task_id_path": model.get("task_id_path", "id"),
+            "status_path": model.get("status_path", "status"),
+            "result_url_path": model.get("result_url_path", "url"),
+            "reference_field": model.get("reference_field", "reference_image"),
+        })
+    return cfg
+
+
+def test_model(model):
+    provider = build_provider(model["protocol"], model_config(model))
+    provider.data_dir = DATA
+    if model["protocol"] == "openai_compat":
+        result = provider.test_connection(verify_model=True)
+    else:
+        result = provider.test_connection()
+    if not result.get("ok"):
+        raise ProviderError("服务可访问，但模型连接测试未通过")
+    return {"ok": True, "message": result.get("message") or "连接成功", "models": result.get("models", [])}
+
+
 def provider_for(name):
     if build_provider is None:
         raise RuntimeError("供应商适配器未安装")
@@ -200,6 +477,25 @@ def provider_for(name):
     provider = build_provider(providers[name].get("type", name), providers[name])
     provider.data_dir = DATA
     return provider
+
+
+def provider_for_job(job):
+    snapshot = job.get("provider_snapshot") or {}
+    if snapshot:
+        protocol = snapshot.get("protocol", "openai_compat")
+        config = {k: v for k, v in snapshot.items() if k not in ("protocol", "access", "provider_name")}
+        provider = build_provider(protocol, config)
+        provider.data_dir = DATA
+        return provider
+    model_id = job.get("model_id")
+    if model_id:
+        model = find_model(model_id)
+        if not model or not model.get("enabled"):
+            raise ProviderError("任务绑定的模型已删除或停用；历史任务不能静默切换到其他模型")
+        provider = build_provider(model["protocol"], model_config(model))
+        provider.data_dir = DATA
+        return provider
+    return provider_for(job.get("provider"))
 
 
 def load_queue_jobs(statuses):
@@ -242,8 +538,12 @@ def ingest_worker_result(job, result):
     content = result.get("content")
     if content is None:
         return job
-    ext = result.get("ext", ".bin")
-    mime = result.get("mime", "application/octet-stream")
+    if not isinstance(content, (bytes, bytearray)) or not content:
+        raise ProviderError("模型返回空媒体内容")
+    if len(content) > 100 * 1024 * 1024:
+        raise ProviderError("模型返回媒体超过 100MB 上限")
+    ext, mime = detect_media_format(
+        content, result.get("mime", ""), result.get("ext", ".bin"), result.get("mime", "application/octet-stream"))
     with LOCK:
         project = load_project(job["project_id"]) if "project_id" in job else None
         if project is None:
@@ -255,16 +555,28 @@ def ingest_worker_result(job, result):
         asset_id = uid("asset")
         file_name = asset_id + ext
         path = DATA / "media" / file_name
-        path.write_bytes(content)
-        asset = {"id": asset_id, "name": f"api-{asset_id}{ext}", "file": file_name, "mime": mime,
-                 "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest(),
-                 "created_at": now(), "job_id": job["id"], "source": "api", "rating": 0, "notes": ""}
-        asset.update(probe_media(path, mime, ext))
-        shot.setdefault("candidates", []).append(asset)
-        target_job.update(status="completed", asset_id=asset_id, provider_task_id=job.get("provider_task_id"),
-                          cost_status=job.get("cost_status", "unknown"), updated_at=now())
-        save_project(project, bump_rev=False)
-        return target_job
+        temp = DATA / "media" / (".api-" + uuid.uuid4().hex + ".part")
+        try:
+            with temp.open("xb") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, path)
+            asset = {"id": asset_id, "name": f"api-{asset_id}{ext}", "file": file_name, "mime": mime,
+                     "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest(),
+                     "created_at": now(), "job_id": job["id"], "source": "api", "rating": 0, "notes": ""}
+            asset.update(probe_media(path, mime, ext))
+            shot.setdefault("candidates", []).append(asset)
+            target_job.update(status="completed", asset_id=asset_id, provider_task_id=job.get("provider_task_id"),
+                              cost_status=job.get("cost_status", "unknown"), updated_at=now())
+            save_project(project, bump_rev=False)
+            if DATA == (ROOT / "data").resolve():
+                runtime_log(f"asset={asset['id']} project={project['id']} bytes={len(content)} mime={mime} source=api")
+            return target_job
+        except Exception:
+            temp.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
+            raise
 
 
 def finalize_rendered(project, rendered_path):
@@ -366,10 +678,10 @@ def load_default_roles():
         if row:
             roles = json.loads(row[0])
             if isinstance(roles, list) and len(roles) == len(ROLES):
-                return roles
+                return apply_model_defaults(roles)
     except (sqlite3.Error, ValueError, TypeError):
         pass
-    return copy.deepcopy(ROLES)
+    return apply_model_defaults(copy.deepcopy(ROLES))
 
 
 def normalize_project(p):
@@ -609,20 +921,29 @@ def save_project(p, bump_rev=True):
             db.execute("UPDATE projects SET summary_json=? WHERE id=?",
                        (json.dumps(summary, ensure_ascii=False), p["id"]))
 
-            db.execute("DELETE FROM assets WHERE project_id=?", (p["id"],))
+            active_bgm_id = (p.get("bgm_asset") or {}).get("id")
+            if not active_bgm_id:
+                db.execute("DELETE FROM assets WHERE project_id=? AND slot='bgm'", (p["id"],))
+            else:
+                db.execute("DELETE FROM assets WHERE project_id=? AND slot='bgm' AND id!=?",
+                           (p["id"], active_bgm_id))
+            upsert_asset = (
+                "INSERT INTO assets VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET shot_id=excluded.shot_id, slot=excluded.slot, "
+                "sha256=excluded.sha256, bytes=excluded.bytes, duration_sec=excluded.duration_sec, "
+                "width=excluded.width, height=excluded.height, created_at=excluded.created_at, "
+                "document=excluded.document"
+            )
             for shot in p.get("shots", []):
                 for asset in shot.get("candidates", []):
-                    db.execute("INSERT INTO assets VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                               asset_row(p["id"], shot["id"], asset))
+                    db.execute(upsert_asset, asset_row(p["id"], shot["id"], asset))
             for asset in p.get("reference_assets", []):
                 asset["slot"] = "reference"
-                db.execute("INSERT INTO assets VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                           asset_row(p["id"], None, asset))
+                db.execute(upsert_asset, asset_row(p["id"], None, asset))
             if p.get("bgm_asset"):
                 p["bgm_asset"]["slot"] = "bgm"
                 p["bgm_asset_id"] = p["bgm_asset"]["id"]
-                db.execute("INSERT INTO assets VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                           asset_row(p["id"], None, p["bgm_asset"]))
+                db.execute(upsert_asset, asset_row(p["id"], None, p["bgm_asset"]))
 
 
 def invalidate(p, stage):
@@ -837,6 +1158,12 @@ def present(p):
                 )
     out["binding_valid"] = binding_valid(p)
     out["cost_summary"] = cost_summary(out.get("jobs", []))
+    for job in out.get("jobs", []):
+        if job.get("provider_snapshot"):
+            snapshot = job["provider_snapshot"]
+            ready = bool(snapshot.get("key_ref")) or snapshot.get("access") == "local"
+            snapshot.pop("key_ref", None)
+            snapshot["key_ready"] = ready
     return out
 
 
@@ -982,9 +1309,19 @@ def mutate(p, action, body):
         role = next((r for r in p["roles"] if r["id"] == body["role_id"]), None)
         if not role:
             raise ValueError("模型岗位不存在")
-        for k in ["provider", "model", "notes"]:
-            role[k] = text(body.get(k, ""), 5000)
-        role["seed"] = bool(body.get("seed"))
+        if body.get("model_id"):
+            model = find_model(body["model_id"])
+            if not model or not model.get("enabled"):
+                raise ValueError("所选模型不存在或已停用")
+            if role["kind"] not in model.get("capabilities", []):
+                raise ValueError("所选模型不支持此岗位能力")
+            role.update(model_id=model["id"], provider=model["provider_name"], model=model["model"])
+        else:
+            for k in ["provider", "model"]:
+                role[k] = text(body.get(k, role[k]), 5000)
+            role.pop("model_id", None)
+        role["notes"] = text(body.get("notes", role.get("notes", "")), 5000)
+        role["seed"] = bool(body.get("seed", role.get("seed", False)))
         if body.get("mode") in ("manual", "api"):
             role["mode"] = body["mode"]
         event(p, f"更新模型岗位：{role['name']}（{'API 自动执行' if role.get('mode') == 'api' else '外部手动执行'}）")
@@ -993,24 +1330,28 @@ def mutate(p, action, body):
         if not role or role["kind"] not in ["image", "video", "audio", "text", "review"]:
             raise ValueError("请选择图片、视频、配音、文本或预检岗位")
         if not role["model"].strip():
-            raise ValueError("请先在模型岗位填写模型名称")
+            raise ValueError("请先在模型岗位选择或填写模型")
         kind = role["kind"]
+        bound_model = None
+        provider_snapshot = None
+        if role.get("model_id"):
+            bound_model = find_model(role["model_id"])
+            if not bound_model or not bound_model.get("enabled"):
+                raise ValueError("岗位绑定的模型已删除或停用，请重新选择")
+            if kind not in bound_model.get("capabilities", []):
+                raise ValueError("岗位绑定的模型不支持此任务类型")
+            provider_snapshot = dict(model_config(bound_model), protocol=bound_model["protocol"],
+                                     access=bound_model["access"], provider_name=bound_model["provider_name"])
+            if role.get("mode") == "api" and not model_key_ready(bound_model):
+                raise ValueError("模型凭据未就绪，请先配置 API Key 或凭据引用")
         unit_cents = money_cents(body.get("unit_cost", 0), 0, 1000000, "单个任务预估费用")
         reserved = sum(job_cents(j) for j in p["jobs"] if j["status"] != "cancelled")
         batch = uid("batch")
         api_mode = role.get("mode") == "api"
-        if api_mode:
-            if body.get("confirm_paid") is not True:
-                raise ValueError("API 执行需要先确认预计付费金额")
-            limits = load_config().get("limits", {})
-            daily_limit = int(limits.get("daily_budget_cents", 0))
-            today = now()[:10]
-            spent = daily_budget_summary(today)["used"]
-            planned = len(body.get("shot_ids", [])) * int(body.get("count", 1)) * unit_cents if kind in ("image", "video", "audio") else unit_cents
-            if daily_limit and spent + planned > daily_limit:
-                raise ValueError("超过 config.local.json 的全库跨项目单日预算上限")
-        job_status = "queued" if api_mode else "waiting_external"
-        execution = "api" if api_mode else "manual"
+        shots = []
+        ids = []
+        count = 1
+        base = 42
         if kind in ["image", "video", "audio"]:
             ids = body.get("shot_ids", [])
             if not isinstance(ids, list) or not ids or len(ids) != len(set(ids)):
@@ -1019,14 +1360,37 @@ def mutate(p, action, body):
                 count = integer(body.get("count", 1), 1, 8, "每镜头候选数")
                 if count != 1:
                     raise ValueError("配音任务每次只建立1条")
-                base = 42
             else:
                 count = integer(body.get("count"), 1, 8, "每镜头候选数")
                 base = integer(body.get("seed", 42), 0, 2147483640, "起始种子")
             if len(ids) * count > 100:
                 raise ValueError("单批最多100个候选任务")
-            if reserved + len(ids) * count * unit_cents > budget_cents(p):
-                raise ValueError("预计累计成本超过任务书预算，请减少候选或调整预算")
+            planned = len(ids) * count * unit_cents
+        elif kind == "text":
+            planned = unit_cents
+        else:
+            ids = body.get("shot_ids", [])
+            if not isinstance(ids, list) or not ids or len(ids) != len(set(ids)):
+                raise ValueError("请选择不重复的镜头")
+            shots = [find_shot(p, sid) for sid in ids]
+            for shot in shots:
+                if not shot["selected"]:
+                    raise ValueError(f"镜头「{shot['title']}」尚未采用素材，无法建立预检任务")
+            planned = len(shots) * unit_cents
+        if api_mode:
+            if body.get("confirm_paid") is not True:
+                raise ValueError("API 执行需要先确认预计付费金额")
+            limits = load_config().get("limits", {})
+            daily_limit = int(limits.get("daily_budget_cents", 0) or 0)
+            today = now()[:10]
+            spent = daily_budget_summary(today)["used"]
+            if daily_limit and spent + planned > daily_limit:
+                raise ValueError("超过 config.local.json 的全库跨项目单日预算上限")
+        if reserved + planned > budget_cents(p):
+            raise ValueError("预计累计成本超过任务书预算，请减少候选或调整预算")
+        job_status = "queued" if api_mode else "waiting_external"
+        execution = "api" if api_mode else "manual"
+        if kind in ["image", "video", "audio"]:
             for sid in ids:
                 shot = find_shot(p, sid)
                 if kind == "audio":
@@ -1052,16 +1416,16 @@ def mutate(p, action, body):
                     p["jobs"].append({"id": uid("job"), "batch_id": batch, "shot_id": sid,
                         "shot_title": shot["title"], "kind": kind, "role_id": role["id"],
                         "provider": role["provider"], "model": role["model"], "prompt": prompt,
+                        "model_id": role.get("model_id"), "provider_snapshot": provider_snapshot,
                         "seed": (base+i) if (role["seed"] and kind != "audio") else None, "status": job_status,
                         "estimated_cost": unit_cents / 100, "estimated_cost_cents": unit_cents,
                         "created_at": now(), "asset_id": None,
                         "reference_asset_id": reference, "parameters": parameters,
                         "execution": execution, "request_id": uid("req") if api_mode else None,
                         "cost_status": "estimated", "error": ""})
-            event(p, f"建立外部执行批次，{len(ids)*count} 个任务；未调用模型，费用为人工估计。")
+            event(p, f"建立 API 队列批次，{len(ids)*count} 个任务；费用为提交前预估。" if api_mode
+                     else f"建立外部执行批次，{len(ids)*count} 个任务；未调用模型，费用为人工估计。")
         elif kind == "text":
-            if reserved + unit_cents > budget_cents(p):
-                raise ValueError("预计累计成本超过任务书预算，请减少候选或调整预算")
             brief = copy.deepcopy(p["brief"])
             if role["id"] == "writer":
                 prompt = f"根据任务书撰写一条 {p['brief']['duration']} 秒、{p['brief']['ratio']} 画幅的视频脚本，按镜头分行输出旁白。"
@@ -1084,23 +1448,16 @@ def mutate(p, action, body):
             p["jobs"].append({"id": uid("job"), "batch_id": batch, "shot_id": None,
                 "shot_title": title, "kind": "text", "role_id": role["id"],
                 "provider": role["provider"], "model": role["model"], "prompt": prompt,
+                "model_id": role.get("model_id"), "provider_snapshot": provider_snapshot,
                 "seed": None, "status": job_status,
                 "estimated_cost": unit_cents / 100, "estimated_cost_cents": unit_cents,
                 "created_at": now(), "asset_id": None, "reference_asset_id": None,
                 "parameters": parameters, "execution": execution,
                 "request_id": uid("req") if api_mode else None,
                 "cost_status": "estimated", "error": ""})
-            event(p, f"建立文本任务：{title}；未调用模型，费用为人工估计。")
+            event(p, f"建立 API 文本任务：{title}；费用为提交前预估。" if api_mode
+                     else f"建立文本任务：{title}；未调用模型，费用为人工估计。")
         else:
-            ids = body.get("shot_ids", [])
-            if not isinstance(ids, list) or not ids or len(ids) != len(set(ids)):
-                raise ValueError("请选择不重复的镜头")
-            shots = [find_shot(p, sid) for sid in ids]
-            for shot in shots:
-                if not shot["selected"]:
-                    raise ValueError(f"镜头「{shot['title']}」尚未采用素材，无法建立预检任务")
-            if reserved + len(shots) * unit_cents > budget_cents(p):
-                raise ValueError("预计累计成本超过任务书预算，请减少候选或调整预算")
             for shot in shots:
                 asset = next((a for a in shot["candidates"] if a["id"] == shot["selected"]), None)
                 if not asset:
@@ -1108,6 +1465,7 @@ def mutate(p, action, body):
                 p["jobs"].append({"id": uid("job"), "batch_id": batch, "shot_id": shot["id"],
                     "shot_title": shot["title"], "kind": "review", "role_id": role["id"],
                     "provider": role["provider"], "model": role["model"],
+                    "model_id": role.get("model_id"), "provider_snapshot": provider_snapshot,
                     "prompt": f"对镜头「{shot['title']}」的已采用素材做视觉预检，列出角色一致性、动作、构图和画面缺陷。",
                     "seed": None, "status": job_status,
                     "estimated_cost": unit_cents / 100, "estimated_cost_cents": unit_cents,
@@ -1118,7 +1476,7 @@ def mutate(p, action, body):
                                    "checks": ["角色一致性", "动作与物理合理性", "构图与画面缺陷", "与分镜描述一致"]},
                     "execution": execution, "request_id": uid("req") if api_mode else None,
                     "cost_status": "estimated", "error": ""})
-            event(p, f"建立视觉预检任务，{len(shots)} 个镜头；引用已采用素材，不套用生成参数。")
+            event(p, f"建立 {'API ' if api_mode else ''}视觉预检任务，{len(shots)} 个镜头；引用已采用素材，不套用生成参数。")
     elif action == "job_status":
         job = next((j for j in p["jobs"] if j["id"] == body["job_id"]), None)
         if not job or body.get("status") not in ["waiting_external", "failed", "cancelled"]:
@@ -1380,6 +1738,8 @@ def task_package(p):
     jobs = []
     for job in p["jobs"]:
         item = copy.deepcopy(job)
+        if item.get("provider_snapshot"):
+            item["provider_snapshot"].pop("key_ref", None)
         inputs = {"brief": "brief", "shot": next((s for s in shot_rows if s["id"] == job.get("shot_id")), None)}
         if job.get("kind") == "text":
             inputs["script"] = p["script"] if job.get("role_id") == "storyboard" else ""
@@ -1416,6 +1776,249 @@ def srt(p):
     rows = [row for row in timeline(p) if (row.get("narration") or "").strip()]
     return "\n\n".join(f"{i+1}\n{stamp(r['start'])} --> {stamp(r['start']+r['duration'])}\n{r['narration'].strip()}"
                        for i, r in enumerate(rows)) + ("\n" if rows else "")
+
+
+def redact_model_error(message):
+    return redact_secret_text(message)
+
+
+def model_mutation(body, existing=None):
+    payload = dict(body)
+    key = payload.pop("key", None)
+    if key is not None and key != "":
+        key = validate_model_key_format(key)
+    else:
+        key = None
+    model_id = (existing or {}).get("id") or uid("model")
+    if key:
+        payload["key_ref"] = keychain_ref(model_id)
+    elif existing and payload.get("key_ref") is None:
+        payload["key_ref"] = existing.get("key_ref", "")
+    candidate = validate_model_payload(payload, existing, model_id=model_id, has_new_key=bool(key))
+    if key:
+        write_model_key(candidate["id"], key)
+    return candidate
+
+
+def archive_model(model_id):
+    references = model_references(model_id)
+    defaults = load_model_defaults()
+    if model_id in defaults.values():
+        references.append("默认模型")
+    if references:
+        raise ValueError("模型仍被引用，请先改绑：" + "；".join(references[:8]))
+    models = load_models(True)
+    model = find_model(model_id, models)
+    if not model:
+        raise ValueError("模型不存在")
+    model["archived_at"] = now()
+    model["enabled"] = False
+    save_models(models)
+    return model
+
+
+def restore_model(model_id):
+    models = load_models(True)
+    model = find_model(model_id, models, include_archived=True)
+    if not model:
+        raise ValueError("模型不存在")
+    model["archived_at"] = None
+    model["enabled"] = True
+    model["updated_at"] = now()
+    save_models(models)
+    return model
+
+
+def model_presets():
+    return {
+        "cloud": [
+            {"id": "deepseek", "name": "DeepSeek", "provider_name": "DeepSeek", "access": "remote",
+             "protocol": "openai_compat", "endpoint": "https://api.deepseek.com/v1",
+             "model": "deepseek-chat", "capabilities": ["text"], "category": "编剧/分镜",
+             "notes": "填写 DeepSeek API Key，支持一键拉取模型。"},
+            {"id": "dashscope_compat", "name": "阿里云百炼 / 通义千问", "provider_name": "阿里云百炼", "access": "remote",
+             "protocol": "openai_compat", "endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+             "model": "qwen-plus", "capabilities": ["text", "review"], "category": "文本/视觉",
+             "notes": "OpenAI 兼容模式，可拉取 qwen-plus、qwen-vl-max 等模型。"},
+            {"id": "ark_compat", "name": "火山方舟 / 豆包", "provider_name": "火山方舟", "access": "remote",
+             "protocol": "openai_compat", "endpoint": "https://ark.cn-beijing.volces.com/api/v3",
+             "model": "", "capabilities": ["text", "image", "review"], "category": "文本/生图/视觉",
+             "notes": "填写火山方舟推理接入点 ID（ep-...）或对应模型 ID。"},
+            {"id": "siliconflow", "name": "硅基流动 SiliconFlow", "provider_name": "SiliconFlow", "access": "remote",
+             "protocol": "openai_compat", "endpoint": "https://api.siliconflow.cn/v1",
+             "model": "Qwen/Qwen2.5-7B-Instruct", "capabilities": ["text", "image", "audio", "review"],
+             "category": "多能力聚合", "notes": "同一 Key 支持文本、图片、语音及视觉模型，可点击拉取列表。"},
+            {"id": "openai_custom", "name": "OpenAI / 通用聚合站", "provider_name": "OpenAI 兼容站", "access": "remote",
+             "protocol": "openai_compat", "endpoint": "https://api.openai.com/v1",
+             "model": "gpt-4o-mini", "capabilities": ["text", "image", "audio", "review"],
+             "category": "通用", "notes": "填写任意支持 /v1 的 HTTPS 服务地址。"},
+            {"id": "cloud_video_async", "name": "异步图/视频生成 API（cloud_media）", "provider_name": "云端异步媒体",
+             "access": "remote", "protocol": "cloud_media",
+             "endpoint": "https://example.com/v1/videos/generations",
+             "poll_endpoint": "https://example.com/v1/videos/tasks/{task_id}",
+             "health_endpoint": "", "task_id_path": "data.task.id", "status_path": "data.status",
+             "result_url_path": "data.result.url", "reference_field": "reference_image",
+             "model": "", "capabilities": ["video"], "category": "动态镜头",
+             "notes": "适用于异步视频或图像生成接口（如万相/即梦/Seedance/可灵网关），请按厂商文档填提交/轮询地址与路径映射。"},
+        ],
+        "local": [
+            {"id": "ollama", "name": "Ollama 本机服务", "provider_name": "Ollama", "access": "local",
+             "protocol": "openai_compat", "endpoint": "http://127.0.0.1:11434/v1",
+             "model": "", "capabilities": ["text", "review"], "category": "本地模型",
+             "notes": "免 Key；请先确保本机已运行 ollama serve 并拉取至少一个模型。"},
+            {"id": "lm_studio", "name": "LM Studio", "provider_name": "LM Studio", "access": "local",
+             "protocol": "openai_compat", "endpoint": "http://127.0.0.1:1234/v1",
+             "model": "", "capabilities": ["text", "review"], "category": "本地模型",
+             "notes": "开启 LM Studio Local Server 后可直接拉取已加载模型。"},
+            {"id": "lan_openai", "name": "llama.cpp / vLLM / 局域网 GPU", "provider_name": "局域网本地服务", "access": "local",
+             "protocol": "openai_compat", "endpoint": "http://127.0.0.1:8080/v1",
+             "model": "", "capabilities": ["text", "image", "audio", "review"], "category": "本地/局域网",
+             "notes": "支持 127.0.0.1、localhost 及局域网私有 IP（如 http://192.168.x.x:8000/v1）。"},
+            {"id": "macos_say", "name": "macOS 系统内置配音（零成本）", "provider_name": "macOS 系统语音", "access": "local",
+             "protocol": "macos_say", "endpoint": "",
+             "model": "Tingting", "capabilities": ["audio"], "category": "本机配音",
+             "notes": "免地址免 Key，直接调用系统 say + afconvert 合成中文旁白 WAV，可点扫描音色。"},
+            {"id": "local_media", "name": "本地异步媒体/ComfyUI 网关", "provider_name": "本地媒体服务", "access": "local",
+             "protocol": "cloud_media", "endpoint": "http://127.0.0.1:8188/submit",
+             "poll_endpoint": "http://127.0.0.1:8188/tasks/{task_id}",
+             "health_endpoint": "", "task_id_path": "id", "status_path": "status",
+             "result_url_path": "url", "reference_field": "reference_image",
+             "model": "default", "capabilities": ["image", "video", "audio"], "category": "本地媒体",
+             "notes": "本机或局域网私有地址免 Key；适合本地 ComfyUI/TTS HTTP 包装网关。"},
+        ],
+    }
+
+
+def _discover_hint(message, endpoint, protocol):
+    msg = str(message)
+    if "11434" in endpoint and ("Connection refused" in msg or "网络不可用" in msg):
+        return "本机 Ollama 似乎尚未启动，请在终端执行 ollama serve 或打开 Ollama 客户端后重试。"
+    if "HTTP 401" in msg or "HTTP 403" in msg or "凭据未就绪" in msg:
+        return "请检查 API Key 是否正确、未过期，并确认账户已开通对应模型权限。"
+    if "HTTP 404" in msg and protocol == "openai_compat":
+        return "请核对服务地址末尾是否包含 /v1（如 https://api.deepseek.com/v1）。"
+    if "尚未安装任何模型" in msg:
+        return "请先执行 ollama pull <模型名>（如 ollama pull qwen2.5:7b）后再连接。"
+    return ""
+
+
+def discover_models(body):
+    access = body.get("access", "remote")
+    protocol = body.get("protocol", "openai_compat")
+    model_capabilities(protocol)
+    existing = find_model(text(body.get("model_id", ""), 100), include_archived=True) if body.get("model_id") else None
+    endpoint = validate_model_endpoint(body.get("endpoint", (existing or {}).get("endpoint", "")), access, protocol)
+    cfg = {"endpoint": endpoint, "model": text(body.get("model", ""), 200), "key_ref": ""}
+    ephemeral_key = body.get("key")
+    if isinstance(ephemeral_key, str) and ephemeral_key.strip():
+        cfg["_ephemeral_key"] = validate_model_key_format(ephemeral_key)
+    else:
+        ref = body.get("key_ref")
+        if ref is not None:
+            ref = text(ref, 500)
+            if ref and (not ref.startswith(("keychain:", "env:")) or not ref.split(":", 1)[1]):
+                raise ValueError("凭据引用必须以 keychain: 或 env: 开头")
+            cfg["key_ref"] = ref
+        elif existing:
+            cfg["key_ref"] = existing.get("key_ref", "")
+    if protocol == "cloud_media":
+        poll_raw = text(body.get("poll_endpoint", (existing or {}).get("poll_endpoint", "")), 2000)
+        health_raw = text(body.get("health_endpoint", (existing or {}).get("health_endpoint", "")), 2000)
+        cfg.update({
+            "submit_endpoint": endpoint,
+            "poll_endpoint": validate_model_endpoint(poll_raw, access, protocol, allow_placeholder=True) if poll_raw else "",
+            "health_endpoint": validate_model_endpoint(health_raw, access, protocol) if health_raw else "",
+        })
+    provider = build_provider(protocol, cfg)
+    started = time.monotonic()
+    try:
+        if protocol == "openai_compat":
+            models = provider.list_models()
+            latency = round((time.monotonic() - started) * 1000)
+            if not models:
+                hint = "请先执行 ollama pull <模型名>。" if "11434" in endpoint else "接口未返回模型清单，可手动填写模型 ID。"
+                return {"ok": True, "models": [], "latency_ms": latency, "message": "服务可达，但列表为空", "hint": hint}
+            return {"ok": True, "models": models, "latency_ms": latency,
+                    "message": f"已发现 {len(models)} 个可用模型", "hint": ""}
+        if protocol == "macos_say":
+            voices = provider.list_models()
+            latency = round((time.monotonic() - started) * 1000)
+            return {"ok": True, "models": voices, "latency_ms": latency,
+                    "message": f"已扫描 {len(voices)} 个本机音色", "hint": ""}
+        res = provider.test_connection()
+        latency = round((time.monotonic() - started) * 1000)
+        return {"ok": bool(res.get("ok")), "models": [], "latency_ms": latency,
+                "message": res.get("message") or "端点可达", "hint": ""}
+    except Exception as error:
+        cleaned = redact_model_error(str(error))
+        raise ValueError(cleaned + ((" · " + _discover_hint(cleaned, endpoint, protocol)) if _discover_hint(cleaned, endpoint, protocol) else "")) from error
+
+
+def system_runtime():
+    limits = dict(load_config().get("limits") or {})
+    import render as render_module
+    ffmpeg = render_module.find_binary("ffmpeg", limits)
+    ffprobe = render_module.find_binary("ffprobe", limits)
+    ollama_bin = shutil.which("ollama")
+    ollama_models = []
+    ollama_running = False
+    try:
+        req = urllib.request.Request("http://127.0.0.1:11434/api/tags")
+        with urllib.request.urlopen(req, timeout=0.6) as resp:
+            if resp.status == 200:
+                ollama_running = True
+                data = json.loads(resp.read() or b"{}")
+                ollama_models = [str(m.get("name")) for m in data.get("models", []) if m.get("name")]
+    except Exception:
+        pass
+    say_voices = []
+    if build_provider is not None:
+        try:
+            say_voices = build_provider("macos_say", {}).list_models()
+        except Exception:
+            say_voices = []
+    return {
+        "ollama": {"installed": bool(ollama_bin), "running": ollama_running,
+                   "endpoint": "http://127.0.0.1:11434/v1", "models": ollama_models[:30]},
+        "macos_say": {"ready": bool(shutil.which("say") and shutil.which("afconvert")),
+                      "voices": say_voices[:30]},
+        "ffmpeg": {"ready": bool(ffmpeg and ffprobe), "ffmpeg_path": ffmpeg or limits.get("ffmpeg_path", ""),
+                   "ffprobe_path": ffprobe or limits.get("ffprobe_path", "")},
+        "limits": {
+            "daily_budget_cents": int(limits.get("daily_budget_cents", 0) or 0),
+            "ffmpeg_path": str(limits.get("ffmpeg_path") or ""),
+            "ffprobe_path": str(limits.get("ffprobe_path") or ""),
+            "burn_subtitles": bool(limits.get("burn_subtitles", True)),
+        },
+    }
+
+
+def save_limits(body):
+    daily_cents = integer(body.get("daily_budget_cents", 0), 0, 100000000, "单日预算上限（分）")
+    ffmpeg_path = text(body.get("ffmpeg_path", ""), 1000)
+    ffprobe_path = text(body.get("ffprobe_path", ""), 1000)
+    burn_subtitles = bool(body.get("burn_subtitles", True))
+    with LOCK:
+        cfg = load_config()
+        if not isinstance(cfg, dict):
+            cfg = {}
+        cfg["limits"] = {
+            "daily_budget_cents": daily_cents,
+            "ffmpeg_path": ffmpeg_path,
+            "ffprobe_path": ffprobe_path,
+            "burn_subtitles": burn_subtitles,
+        }
+        temp = CONFIG_PATH.parent / (".config-" + uuid.uuid4().hex + ".part")
+        try:
+            with temp.open("w", encoding="utf-8") as handle:
+                json.dump(cfg, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, CONFIG_PATH)
+        finally:
+            temp.unlink(missing_ok=True)
+    return system_runtime()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1471,6 +2074,22 @@ class Handler(BaseHTTPRequestHandler):
                                        "storage": "SQLite", "data_dir": str(DATA), "mode": "local-dual"})
             if path == "/api/settings":
                 return self.send(200, {"default_roles": load_default_roles()})
+            if path == "/api/models":
+                archived = parse_qs(urlparse(self.path).query).get("archived") == ["1"]
+                return self.send(200, {"models": [public_model(m) for m in load_models(archived)],
+                                       "defaults": load_model_defaults(),
+                                       "protocols": [
+                                           {"id": "openai_compat", "name": "OpenAI 兼容 HTTP API",
+                                            "capabilities": model_capabilities("openai_compat")},
+                                           {"id": "cloud_media", "name": "异步云端 / 本地媒体 API（含视频）",
+                                            "capabilities": model_capabilities("cloud_media")},
+                                           {"id": "macos_say", "name": "macOS 系统语音（免费配音）",
+                                            "capabilities": model_capabilities("macos_say")},
+                                       ]})
+            if path == "/api/models/presets":
+                return self.send(200, model_presets())
+            if path == "/api/system/runtime":
+                return self.send(200, system_runtime())
             if path == "/api/providers":
                 providers = load_config().get("providers", {})
                 return self.send(200, [{"name": name, "type": item.get("type", name),
@@ -1500,11 +2119,11 @@ class Handler(BaseHTTPRequestHandler):
                         zip_path = export_dir / ("export-" + uuid.uuid4().hex + ".zip")
                         try:
                             with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
-                                z.writestr("project.json", json.dumps({"format": "frameflow-project-v2", "project": p, "timeline": timeline(p)}, ensure_ascii=False, indent=2))
+                                z.writestr("project.json", json.dumps({"format": "frameflow-project-v2", "project": present(p), "timeline": timeline(p)}, ensure_ascii=False, indent=2))
                                 z.writestr("tasks.json", json.dumps(task_package(p), ensure_ascii=False, indent=2))
                                 z.writestr("subtitles-draft.srt", srt(p))
                                 z.writestr("subtitles.srt", srt(p))
-                                z.writestr("READ-ME.txt", "FrameFlow 项目交接包\nproject.json 包含全部制作数据、多轨采用关系、任务参数和时间线。\ntasks.json 为 frameflow-task-package-v2。\nmedia/ 保存原始候选及当前成片。\nadopted/ 按镜头序号提供画面、配音与背景音乐，可直接拖入剪辑器。\nsubtitles.srt 依据当前镜头时长生成，配音校时后应重新导出。\n本版本不自动生成或剪辑视频；请在外部剪辑器完成成片后导入审核。\n导出状态：" + ("人工审核已通过" if p["approvals"].get("review") else "草稿，尚未通过完整人工审核") + "\n")
+                                z.writestr("READ-ME.txt", "FrameFlow 项目交接包\nproject.json 包含全部制作数据、多轨采用关系、任务参数和时间线（已脱敏，不含任何密钥或 key_ref）。\ntasks.json 为 frameflow-task-package-v2。\nmedia/ 保存原始候选及当前成片。\nadopted/ 按镜头序号提供画面、配音与背景音乐，可直接拖入剪辑器。\nsubtitles.srt 依据当前镜头时长生成，配音校时后应重新导出。\n工作台支持外部手动回填、API 自动队列、故事板连播及本机 FFmpeg 一键合成成片；也可在外部剪辑器精剪后回导审核。\n导出状态：" + ("人工审核已通过" if p["approvals"].get("review") else "草稿，尚未通过完整人工审核") + "\n")
                                 for a in all_assets(p):
                                     source = DATA / "media" / a["file"]
                                     if not source.is_file():
@@ -1617,19 +2236,148 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     output.unlink(missing_ok=True)
                     raise
+            if path == "/api/models/discover":
+                try:
+                    return self.send(200, discover_models(body))
+                except ValueError as error:
+                    return self.send(400, {"ok": False, "error": str(error)})
+            if path == "/api/models/test":
+                model_id = text(body.get("id", ""), 100)
+                model = find_model(model_id)
+                if not model or not model.get("enabled"):
+                    raise ValueError("模型不存在或已停用")
+                try:
+                    result = test_model(model)
+                except Exception as error:
+                    with LOCK:
+                        models = load_models(True)
+                        target = find_model(model_id, models)
+                        if target:
+                            target.update(connection_status="failed", last_tested_at=now(),
+                                          last_error=redact_model_error(str(error)))
+                            save_models(models)
+                    return self.send(400, {"ok": False, "error": redact_model_error(str(error))[:300]})
+                with LOCK:
+                    models = load_models(True)
+                    target = find_model(model_id, models)
+                    if target:
+                        target.update(connection_status="connected", last_tested_at=now(), last_error="")
+                        save_models(models)
+                return self.send(200, result)
+            model_match = re.fullmatch(r"/api/models/(create|update|archive|restore)", path)
+            if model_match:
+                action = model_match[1]
+                if action == "archive":
+                    model_id = text(body.get("id", ""), 100)
+                    references = model_references(model_id)
+                    if model_id in load_model_defaults().values():
+                        references.append("默认模型")
+                    if references:
+                        return self.send(409, {"error": "模型仍被引用，请先改绑：" + "；".join(references[:8])})
+                    with LOCK:
+                        return self.send(200, {"model": public_model(archive_model(model_id))})
+                if action == "restore":
+                    model_id = text(body.get("id", ""), 100)
+                    with LOCK:
+                        return self.send(200, {"model": public_model(restore_model(model_id))})
+                existing = find_model(text(body.get("id", ""), 100)) if action == "update" else None
+                if action == "update" and not existing:
+                    raise ValueError("模型不存在")
+                candidate = model_mutation(body, existing)
+                with LOCK:
+                    models = load_models(True)
+                    current = find_model(candidate["id"], models)
+                    if action == "update" and not current:
+                        raise ValueError("模型已被删除")
+                    if current:
+                        index = models.index(current)
+                        models[index] = candidate
+                    else:
+                        models.append(candidate)
+                    save_models(models)
+                    return self.send(201 if action == "create" else 200, {"model": public_model(candidate)})
+            if path == "/api/models/defaults":
+                defaults = body.get("defaults")
+                if not isinstance(defaults, dict):
+                    raise ValueError("默认模型格式不正确")
+                cleaned = {}
+                for role in ROLES:
+                    model_id = defaults.get(role["id"])
+                    if not model_id:
+                        continue
+                    model = find_model(model_id)
+                    if not model or not model.get("enabled") or role["kind"] not in model["capabilities"]:
+                        raise ValueError("默认模型不存在、已停用或能力不匹配")
+                    cleaned[role["id"]] = model_id
+                with LOCK:
+                    write_setting("model_defaults", json.dumps(cleaned, ensure_ascii=False))
+                return self.send(200, {"defaults": cleaned})
+            if path == "/api/model-keys":
+                model = find_model(text(body.get("id", ""), 100))
+                if not model:
+                    raise ValueError("模型不存在")
+                key_action = body.get("action", "set")
+                if key_action == "delete":
+                    delete_model_key(model["id"])
+                    with LOCK:
+                        models = load_models(True)
+                        target = find_model(model["id"], models)
+                        if not target:
+                            raise ValueError("模型已被删除")
+                        target["key_ref"] = ""
+                        target["connection_status"] = "untested"
+                        target["last_tested_at"] = None
+                        target["last_error"] = ""
+                        target["updated_at"] = now()
+                        save_models(models)
+                        return self.send(200, {"model": public_model(target)})
+                key = validate_model_key_format(body.get("key", ""))
+                write_model_key(model["id"], key)
+                with LOCK:
+                    models = load_models(True)
+                    target = find_model(model["id"], models)
+                    if not target:
+                        raise ValueError("模型已被删除")
+                    target["key_ref"] = keychain_ref(model["id"])
+                    target["connection_status"] = "untested"
+                    target["last_tested_at"] = None
+                    target["last_error"] = ""
+                    target["updated_at"] = now()
+                    save_models(models)
+                    return self.send(200, {"model": public_model(target)})
+            if path == "/api/settings/limits":
+                return self.send(200, save_limits(body))
             with LOCK:
                 if path == "/api/providers/test":
                     try:
                         result = provider_for(body.get("name", "")).test_connection()
-                        return self.send(200, {"ok": bool(result.get("ok")), "message": "连接成功" if result.get("ok") else "连接失败"})
+                        return self.send(200, {"ok": bool(result.get("ok")), "message": result.get("message") or ("连接成功" if result.get("ok") else "连接失败")})
                     except Exception as error:
-                        return self.send(400, {"ok": False, "error": str(error)[:300]})
+                        return self.send(400, {"ok": False, "error": redact_model_error(str(error))[:300]})
                 if path == "/api/settings":
                     roles = body.get("default_roles")
                     if not isinstance(roles, list) or len(roles) != len(ROLES):
                         raise ValueError("默认岗位必须完整包含 6 个岗位")
-                    write_setting("default_roles", json.dumps(roles, ensure_ascii=False))
-                    return self.send(200, {"default_roles": roles})
+                    normalized_roles = []
+                    for idx, base_role in enumerate(ROLES):
+                        item = roles[idx] if isinstance(roles[idx], dict) else {}
+                        entry = copy.deepcopy(base_role)
+                        entry["notes"] = text(item.get("notes", entry["notes"]), 5000)
+                        entry["seed"] = bool(item.get("seed", entry["seed"]))
+                        entry["mode"] = item["mode"] if item.get("mode") in ("manual", "api") else "manual"
+                        mid = text(item.get("model_id", ""), 100) if item.get("model_id") else ""
+                        if mid:
+                            bound = find_model(mid)
+                            if not bound or not bound.get("enabled") or entry["kind"] not in bound.get("capabilities", []):
+                                raise ValueError(f"岗位「{entry['name']}」绑定的模型不存在、已停用或能力不匹配")
+                            entry.update(model_id=bound["id"], provider=bound["provider_name"], model=bound["model"])
+                        else:
+                            entry["provider"] = text(item.get("provider", entry["provider"]), 5000)
+                            entry["model"] = text(item.get("model", entry["model"]), 5000)
+                            entry.pop("model_id", None)
+                        normalized_roles.append(entry)
+                    write_setting("default_roles", json.dumps(normalized_roles, ensure_ascii=False))
+                    return self.send(200, {"default_roles": normalized_roles})
                 if path == "/api/projects":
                     p = new_project(text(body.get("name", "新视频项目"), 100) or "新视频项目")
                     if body.get("copy_from"):
@@ -1789,21 +2537,27 @@ def main():
     parser = argparse.ArgumentParser(description="FrameFlow 独立本地视频工作台")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--open", action="store_true", help="在系统浏览器中打开工作台")
-    parser.add_argument("--set-key", metavar="PROVIDER", help="隐藏输入并把凭据写入 macOS 钥匙串")
+    parser.add_argument("--set-key", metavar="PROVIDER_OR_MODEL", help="隐藏输入并把凭据写入 macOS 钥匙串")
     args = parser.parse_args()
     if args.set_key:
-        secret_value = getpass.getpass(f"输入 {args.set_key} API Key（不会回显）：")
+        target = args.set_key
+        account, service = ("frameflow", target)
+        if target.startswith("model:"):
+            account, service = target[6:], "frameflow"
+        elif target.startswith("model_"):
+            account, service = target, "frameflow"
+        secret_value = getpass.getpass(f"输入 {target} API Key（不会回显）：")
         if not secret_value.strip():
             print("未输入内容，未写入钥匙串。")
             raise SystemExit(1)
         result = subprocess.run(
-            ["/usr/bin/security", "add-generic-password", "-a", "frameflow",
-             "-s", args.set_key, "-w", secret_value, "-U"],
+            ["/usr/bin/security", "add-generic-password", "-a", account,
+             "-s", service, "-U", "-w", secret_value],
             capture_output=True, text=True)
         if result.returncode != 0:
             print("写入钥匙串失败，请检查系统钥匙串权限。")
             raise SystemExit(1)
-        print(f"已把 {args.set_key} 凭据写入系统钥匙串；config.local.json 请填写 keychain:frameflow/{args.set_key}。")
+        print(f"已把 {target} 凭据写入系统钥匙串；远程模型可在页面填写 key_ref，或重新输入 Key。")
         return
     url = f"http://127.0.0.1:{args.port}"
 
@@ -1835,7 +2589,7 @@ def main():
                 webbrowser.open(url)
             global WORKER
             if Worker is not None:
-                WORKER = Worker(load_queue_jobs, update_queue_job, provider_for,
+                WORKER = Worker(load_queue_jobs, update_queue_job, provider_for_job,
                                 on_completed=ingest_worker_result)
                 WORKER.start()
             try:

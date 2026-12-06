@@ -968,6 +968,332 @@ class WorkflowTest(unittest.TestCase):
         self.check("可选字幕烧录", "subtitles=filename" in filter_complex, True)
         self.check("输出H264与AAC", "libx264" in args and "aac" in args, True)
 
+    def test_model_library_local_http_and_role_binding(self):
+        calls = []
+
+        class LocalAPI(server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                calls.append(self.path)
+                raw = json.dumps({"data": [{"id": "local-text"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                calls.append((self.path, body))
+                raw = json.dumps({"choices": [{"message": {"content": "第一句\n第二句"}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        local = server.ThreadingHTTPServer(("127.0.0.1", 0), LocalAPI)
+        thread = threading.Thread(target=local.serve_forever, daemon=True)
+        thread.start()
+        try:
+            endpoint = f"http://127.0.0.1:{local.server_port}/v1"
+            code, result = self.req("/api/models/create", {"name": "本地文本", "provider_name": "Ollama",
+                "access": "local", "protocol": "openai_compat", "endpoint": endpoint, "model": "local-text",
+                "capabilities": ["text"], "category": "编剧"})
+            self.check("添加本地模型", code, 201)
+            model = result["model"]
+            self.check("模型ID由服务生成", model["id"].startswith("model_"), True)
+            self.check("本地模型无需Key", model["key_ready"], True)
+            code, tested = self.req("/api/models/test", {"id": model["id"]})
+            self.check("真实本地HTTP连接测试", (code, tested["ok"]), (200, True))
+            code, defaults = self.req("/api/models/defaults", {"defaults": {"writer": model["id"]}})
+            self.check("设置岗位默认模型", code, 200)
+            code, project = self.req("/api/projects", {"name": "默认模型项目"})
+            self.check("新建项目读取默认模型", project["roles"][0]["model_id"], model["id"])
+            project = self.update(project, "brief", {"name": "默认模型项目", "brief": {"topic": "测试", "audience": "测试",
+                "style": "自然", "ratio": "9:16", "duration": 10, "budget": 1}})
+            project = self.update(project, "role", {"role_id": "writer", "model_id": model["id"], "mode": "api"})
+            project = self.update(project, "batch", {"role_id": "writer", "unit_cost": 0, "confirm_paid": True})
+            job = project["jobs"][-1]
+            self.check("岗位冻结模型ID", job["model_id"], model["id"])
+            self.check("任务冻结模型名称", job["model"], "local-text")
+            self.check("任务快照不含前端可见Key", "key_ref" in job["provider_snapshot"], False)
+            provider = server.provider_for_job(job)
+            answer = provider.submit(job, job["request_id"])
+            self.check("真实本地HTTP模型调用", answer["text"], "第一句\n第二句")
+            self.check("实际请求携带模型ID", calls[-1][1]["model"], "local-text")
+            code, blocked = self.req("/api/models/archive", {"id": model["id"]})
+            self.check("被默认和岗位引用不能删除", code, 409)
+            code, listing = self.req("/api/models")
+            self.check("模型列表自动包含新模型", any(m["id"] == model["id"] for m in listing["models"]), True)
+        finally:
+            local.shutdown()
+            local.server_close()
+            thread.join(timeout=3)
+
+    def test_model_key_redaction_and_capability_guards(self):
+        key = "sk-test-model-secret-9462"
+        with mock.patch.object(server, "write_model_key") as write_key, \
+             mock.patch.object(server, "secret", return_value=key):
+            code, result = self.req("/api/models/create", {"name": "远程文本", "provider_name": "兼容平台",
+                "access": "remote", "endpoint": "https://example.invalid/v1", "model": "remote-text",
+                "capabilities": ["text"], "key": key})
+            self.check("远程模型创建", code, 201)
+            model = result["model"]
+            write_key.assert_called_once()
+            self.check("API响应不回传key_ref", "key_ref" in model, False)
+            self.check("API响应不回传Key", key in json.dumps(model), False)
+            code, bad = self.req("/api/models/create", {"name": "错误协议", "provider_name": "x",
+                "access": "local", "endpoint": "http://127.0.0.1:1/v1", "model": "x", "protocol": "custom"})
+            self.check("未知协议拒绝", code, 400)
+            code, bad = self.req("/api/models/create", {"name": "远程明文", "provider_name": "x",
+                "access": "remote", "endpoint": "http://example.invalid/v1", "model": "x", "key_ref": "env:TEST_KEY"})
+            self.check("远程HTTP拒绝", code, 400)
+            project = self.make_project("模型能力校验")
+            project = self.update(project, "role", {"role_id": "image", "model_id": model["id"]}, 400)
+            self.check("能力不匹配拒绝绑定", project["roles"][2].get("model_id"), None)
+            with server.connect() as db:
+                stored = db.execute("SELECT value FROM settings WHERE key='model_library'").fetchone()[0]
+            self.check("数据库不存新Key明文", key in stored, False)
+            code, listing = self.req("/api/models")
+            self.check("列表不泄露Key", key in json.dumps(listing), False)
+            project = self.make_project("模型快照脱敏")
+            project = self.update(project, "role", {"role_id": "writer", "model_id": model["id"], "mode": "api"})
+            project = self.update(project, "batch", {"role_id": "writer", "unit_cost": 0, "confirm_paid": True})
+            code, package = self.req(f"/api/projects/{project['id']}/tasks")
+            self.check("任务包不泄露凭据引用", "key_ref" in json.dumps(package), False)
+            code, bundle = self.req(f"/api/projects/{project['id']}/export")
+            with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+                exported = archive.read("project.json").decode()
+            self.check("导出包不泄露凭据引用", "key_ref" in exported, False)
+            code, _ = self.req("/api/models/archive", {"id": model["id"]})
+            self.check("被岗位和任务引用不能归档", code, 409)
+            code, unused = self.req("/api/models/create", {"name": "未引用远程", "provider_name": "兼容平台",
+                "access": "remote", "endpoint": "https://example.invalid/v1", "model": "unused",
+                "capabilities": ["text"], "key_ref": "env:TEST_KEY"})
+            code, _ = self.req("/api/models/archive", {"id": unused["model"]["id"]})
+            self.check("未引用模型可归档", code, 200)
+            code, listing = self.req("/api/models")
+            self.check("归档后默认列表隐藏", any(m["id"] == unused["model"]["id"] for m in listing["models"]), False)
+
+    def test_m6_keychain_atomicity_restore_and_defaults(self):
+        secret_key = "sk-m6atomic998877"
+        recorded_writes = []
+        recorded_deletes = []
+
+        def fake_write(model_id, value):
+            recorded_writes.append((model_id, value))
+
+        def fake_delete(model_id):
+            recorded_deletes.append(model_id)
+
+        with mock.patch.object(server, "write_model_key", side_effect=fake_write), \
+             mock.patch.object(server, "delete_model_key", side_effect=fake_delete), \
+             mock.patch.object(server, "secret", side_effect=lambda ref: secret_key if any(ref == f"keychain:{mid}/frameflow" for mid, _ in recorded_writes) else ""):
+            code, bad = self.req("/api/models/create", {
+                "name": "", "provider_name": "DeepSeek", "access": "remote",
+                "endpoint": "https://example.invalid/v1", "model": "deepseek-chat", "key": secret_key,
+            })
+            self.check("校验失败不写入钥匙串", (code, len(recorded_writes)), (400, 0))
+
+            code, created = self.req("/api/models/create", {
+                "name": "原子测试模型", "provider_name": "DeepSeek", "access": "remote",
+                "endpoint": "https://example.invalid/v1", "model": "deepseek-chat",
+                "capabilities": ["text"], "key": secret_key,
+            })
+            self.check("创建模型成功", code, 201)
+            mid = created["model"]["id"]
+            self.check("钥匙串账号ID与模型ID严格一致", recorded_writes[-1][0], mid)
+
+            code, bad_upd = self.req("/api/models/update", {
+                "id": mid, "name": "破坏更新", "provider_name": "DeepSeek", "access": "remote",
+                "endpoint": "http://example.invalid/v1", "model": "deepseek-chat",
+                "capabilities": ["text"], "key": "sk-new-should-not-write",
+            })
+            self.check("更新校验失败不覆盖原Key", (code, len(recorded_writes)), (400, 1))
+
+            code, _ = self.req("/api/models/defaults", {"defaults": {"writer": mid, "storyboard": mid}})
+            self.check("单模型设为多岗位默认", code, 200)
+            code, blocked = self.req("/api/models/archive", {"id": mid})
+            self.check("默认引用拒绝归档", code, 409)
+            code, cleared = self.req("/api/models/defaults", {"defaults": {}})
+            self.check("允许清空默认模型", (code, cleared["defaults"]), (200, {}))
+            code, archived = self.req("/api/models/archive", {"id": mid})
+            self.check("清空默认后可归档", (code, bool(archived["model"]["archived_at"])), (200, True))
+            code, restored = self.req("/api/models/restore", {"id": mid})
+            self.check("归档模型可恢复", (code, restored["model"]["archived_at"]), (200, None))
+
+            code, deleted = self.req("/api/model-keys", {"id": mid, "action": "delete"})
+            self.check("钥匙串可删除且重置状态", (code, deleted["model"]["key_ready"], recorded_deletes[-1]), (200, False, mid))
+
+    def test_m6_multiprotocol_discover_lan_and_video_queue(self):
+        from providers.base import ProviderError
+        from providers.openai_compat import OpenAICompatProvider
+
+        lan_ok = server.validate_model_endpoint("http://192.168.1.23:11434/v1", "local", "openai_compat")
+        self.check("局域网本地服务放行", lan_ok, "http://192.168.1.23:11434/v1")
+        with self.assertRaises(ValueError):
+            server.validate_model_endpoint("http://example.invalid/v1", "local", "openai_compat")
+
+        calls = []
+        poll_count = {"n": 0}
+        mp4_bytes = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 32
+
+        class MockMultiHandler(server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, payload, status=200, mime="application/json"):
+                raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                calls.append(("GET", self.path, self.headers.get("Authorization", "")))
+                if self.path == "/empty/v1/models":
+                    return self.reply({"data": []})
+                if self.path == "/empty/api/tags":
+                    return self.reply({"models": []})
+                if self.path == "/ollama/v1/models":
+                    return self.reply({"data": []})
+                if self.path == "/ollama/api/tags":
+                    return self.reply({"models": [{"name": "qwen2.5:7b"}, {"name": "qwen2.5vl:7b"}]})
+                if self.path == "/media/tasks/vid-9":
+                    poll_count["n"] += 1
+                    return self.reply({"data": {"status": "succeeded", "result": {"url": f"http://127.0.0.1:{self.server.server_port}/media/video.mp4"}}})
+                if self.path == "/media/video.mp4":
+                    return self.reply(mp4_bytes, mime="video/mp4")
+                return self.reply({"error": "not found"}, 404)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                calls.append(("POST", self.path, body))
+                if self.path == "/media/submit":
+                    return self.reply({"data": {"task": {"id": "vid-9"}}})
+                return self.reply({"error": "not found"}, 404)
+
+        srv = server.ThreadingHTTPServer(("127.0.0.1", 0), MockMultiHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_port}"
+            code, presets = self.req("/api/models/presets")
+            self.check("预设列表含云端与本地", (code, len(presets["cloud"]) >= 5, len(presets["local"]) >= 4), (200, True, True))
+
+            ephemeral_secret = "sk-ephemeral-discover-4455"
+            code, disc = self.req("/api/models/discover", {
+                "access": "local", "protocol": "openai_compat",
+                "endpoint": base + "/ollama/v1", "key": ephemeral_secret,
+            })
+            self.check("在线发现Ollama模型", (code, disc["ok"], "qwen2.5:7b" in disc["models"]), (200, True, True))
+            with server.connect() as db:
+                settings_dump = json.dumps(db.execute("SELECT key, value FROM settings").fetchall(), ensure_ascii=False)
+            self.check("临时探测Key不落盘", ephemeral_secret in settings_dump, False)
+
+            empty_ollama = OpenAICompatProvider({"endpoint": base + "/empty/v1", "model": "qwen2.5:7b"})
+            with self.assertRaises(ProviderError):
+                empty_ollama.test_connection(verify_model=True)
+
+            code, vid_res = self.req("/api/models/create", {
+                "name": "本地视频模型", "provider_name": "本地媒体",
+                "access": "local", "protocol": "cloud_media",
+                "endpoint": base + "/media/submit",
+                "poll_endpoint": base + "/media/tasks/{task_id}",
+                "task_id_path": "data.task.id", "status_path": "data.status",
+                "result_url_path": "data.result.url", "model": "seedance-test",
+                "capabilities": ["video"], "category": "动态镜头",
+            })
+            self.check("模型库允许添加cloud_media视频模型", code, 201)
+            vid_model = vid_res["model"]
+            p = self.prepare_adopted("视频模型库队列", duration=2)
+            p = self.update(p, "role", {"role_id": "video", "model_id": vid_model["id"], "mode": "api"})
+            p = self.update(p, "batch", {"role_id": "video", "shot_ids": [p["shots"][0]["id"]],
+                                         "count": 1, "seed": 11, "unit_cost": 0, "confirm_paid": True})
+            worker = Worker(server.load_queue_jobs, server.update_queue_job, server.provider_for_job,
+                            on_completed=server.ingest_worker_result)
+            worker.step()
+            worker.step()
+            code, after = self.req(f"/api/projects/{p['id']}")
+            vid_job = next(j for j in after["jobs"] if j["role_id"] == "video")
+            self.check("视频队列原子入库生成MP4候选", (code, vid_job["status"], bool(vid_job["asset_id"]),
+                                           any(a["mime"] == "video/mp4" for a in after["shots"][0]["candidates"])),
+                       (200, "completed", True, True))
+
+            if shutil.which("say") and shutil.which("afconvert"):
+                code, say_disc = self.req("/api/models/discover", {
+                    "access": "local", "protocol": "macos_say", "endpoint": "",
+                })
+                self.check("扫描macOS系统音色", (code, say_disc["ok"], len(say_disc["models"]) > 0), (200, True, True))
+                code, say_res = self.req("/api/models/create", {
+                    "name": "系统中文配音", "provider_name": "macOS 系统语音",
+                    "access": "local", "protocol": "macos_say", "model": say_disc["models"][0],
+                    "capabilities": ["audio"],
+                })
+                self.check("模型库添加macos_say", code, 201)
+                p = self.update(after, "role", {"role_id": "voice", "model_id": say_res["model"]["id"], "mode": "api"})
+                p = self.update(p, "batch", {"role_id": "voice", "shot_ids": [p["shots"][0]["id"]],
+                                             "unit_cost": 0, "confirm_paid": True})
+                worker.step()
+                _, with_voice = self.req(f"/api/projects/{p['id']}")
+                self.check("macos_say入库生成WAV候选", any(a["mime"] == "audio/wav" for a in with_voice["shots"][0]["candidates"]), True)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=3)
+
+    def test_m6_budget_review_presubmit_and_limits(self):
+        from providers.base import redact_secret_text
+
+        self.check("裸sk密钥错误脱敏", "sk-secret999" in redact_secret_text("bad key sk-secret999 rejected"), False)
+        cfg_file = TEST_DIR / "config.local.json"
+        with mock.patch.object(server, "CONFIG_PATH", cfg_file):
+            cfg_file.write_text(json.dumps({"providers": {"keep_me": {"type": "macos_say"}}}, ensure_ascii=False), encoding="utf-8")
+            code, runtime = self.req("/api/system/runtime")
+            self.check("运行环境接口可用", (code, "ollama" in runtime and "macos_say" in runtime and "ffmpeg" in runtime), (200, True))
+            code, saved = self.req("/api/settings/limits", {
+                "daily_budget_cents": 250, "ffmpeg_path": "/usr/local/bin/ffmpeg",
+                "ffprobe_path": "/usr/local/bin/ffprobe", "burn_subtitles": False,
+            })
+            self.check("limits原子保存", (code, saved["limits"]["daily_budget_cents"], saved["limits"]["burn_subtitles"]), (200, 250, False))
+            raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            self.check("保留原有providers字段", "keep_me" in raw_cfg.get("providers", {}), True)
+
+            p = self.prepare_adopted("预检单日限额回归", duration=2)
+            p = self.update(p, "add_shot", {})
+            p = self.update(p, "shot", {"shot_id": p["shots"][1]["id"], "title": "镜头2", "visual": "特写",
+                                        "narration": "第二句", "prompt": "特写", "camera": "固定", "notes": "", "duration": 2})
+            code, p2 = self.upload_candidate(p, p["shots"][1])
+            self.check("第二镜头传图", code, 201)
+            p = self.update(p2, "select", {"shot_id": p2["shots"][1]["id"], "asset_id": p2["shots"][1]["candidates"][0]["id"]})
+            code, remote_m = self.req("/api/models/create", {
+                "name": "预检远程", "provider_name": "兼容站", "access": "remote",
+                "protocol": "openai_compat", "endpoint": "https://example.invalid/v1",
+                "model": "vision-check", "capabilities": ["review"], "key_ref": "env:FRAMEFLOW_TEST_REVIEW_KEY",
+            })
+            self.check("创建远程预检模型", code, 201)
+            with mock.patch.dict(os.environ, {"FRAMEFLOW_TEST_REVIEW_KEY": "sk-review-test-1234"}):
+                p = self.update(p, "role", {"role_id": "reviewer", "model_id": remote_m["model"]["id"], "mode": "api"})
+                p = self.update(p, "batch", {"role_id": "reviewer", "shot_ids": [p["shots"][0]["id"], p["shots"][1]["id"]],
+                                             "unit_cost": 1.5, "confirm_paid": True}, 400)
+                p = self.update(p, "batch", {"role_id": "reviewer", "shot_ids": [p["shots"][0]["id"]],
+                                             "unit_cost": 1, "confirm_paid": False}, 400)
+                p = self.update(p, "batch", {"role_id": "image", "shot_ids": [p["shots"][0]["id"]],
+                                             "count": "bad", "unit_cost": 1, "confirm_paid": True}, 400)
+            bad_jobs = [{"id": "job_presubmit_test", "status": "queued", "provider": "兼容站",
+                         "request_id": "req_presubmit", "attempts": 0, "provider_task_id": "",
+                         "kind": "review", "model": "vision-check",
+                         "provider_snapshot": {"protocol": "openai_compat", "endpoint": "https://example.invalid/v1",
+                                               "model": "vision-check", "key_ref": "env:NONEXISTENT_KEY_XYZ"}}]
+            Worker(lambda statuses: [j for j in bad_jobs if j["status"] in statuses],
+                   lambda job: None, server.provider_for_job).step()
+            self.check("提交前缺凭据不进入unknown_submit", (bad_jobs[0]["status"], bad_jobs[0]["cost_status"], bad_jobs[0]["actual_cost_cents"]),
+                       ("failed", "confirmed", 0))
+
     def test_worker_idempotency_and_unknown_submit(self):
         jobs = [{"id": "job_worker_test", "status": "queued", "provider": "mock",
                  "request_id": "req_worker_test", "attempts": 0, "provider_task_id": ""}]
@@ -1240,16 +1566,21 @@ class WorkflowTest(unittest.TestCase):
     def test_frontend_contract_and_version(self):
         code, health = self.req("/api/health")
         self.check("健康检查", code, 200)
-        self.check("应用版本0.2.0", health["version"], "0.2.0")
+        self.check("应用版本0.3.1", health["version"], "0.3.1")
         self.check("双模运行标识", health["mode"], "local-dual")
         js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
         for needle in ["style_anchor: v.style_anchor", 'mode: form.querySelector(`[name="mode-${role.id}"]`)',
                        "function refreshJobsView()", "async function uploadFiles", "data-dropzone",
                        "function lightboxModal", "function compareModal", "function jobDetailModal",
-                       "toggle-archived-projects", "toggle-archived-candidates", "upload-bgm"]:
+                       "toggle-archived-projects", "toggle-archived-candidates", "upload-bgm",
+                       'role-model-select-${r.id}', 'model_id: form.querySelector(\'[name="model_id"]\')',
+                       'uploadFile(el.dataset.id, el.dataset.job, false, "candidate")',
+                       "discover-models", "restore-model", "role-default", "edit-limits"]:
             self.check("前端契约 " + needle, needle in js, True)
+        self.check("修复岗位卡片重复id", 'id="model-${r.id}"' in js, False)
         source = (ROOT / "server.py").read_text(encoding="utf-8")
         self.check("save_project不再全表删除jobs", "DELETE FROM jobs WHERE project_id" in source, False)
+        self.check("save_project不再全表删除assets", 'DELETE FROM assets WHERE project_id=?"' in source, False)
         self.check("render执行不持全局锁", "never hold the global" in source, True)
 
     def test_workspace_guardrails_and_release_window(self):

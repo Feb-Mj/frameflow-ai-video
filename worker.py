@@ -6,6 +6,13 @@ provider task id always becomes `unknown_submit` on restart: never auto-resubmit
 """
 import threading
 import time
+try:
+    from providers.base import PreSubmitError, redact_secret_text
+except ImportError:
+    PreSubmitError = ValueError
+
+    def redact_secret_text(message):
+        return str(message)[:300]
 
 
 class Worker:
@@ -38,15 +45,24 @@ class Worker:
 
     def _submit(self, job):
         job["status"] = "submitting"
-        job["attempts"] = int(job.get("attempts", 0)) + 1
+        job["attempts"] = int(job.get("attempts") or 0) + 1
         job["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
         self.update_job(job)
         try:
-            provider = self.provider_for(job.get("provider"))
+            provider = self.provider_for(job)
             result = provider.submit(job, job.get("request_id") or job["id"])
+        except PreSubmitError as error:
+            job["status"] = "failed"
+            job["error"] = f"提交前校验失败：{redact_secret_text(str(error))[:300]}"
+            job["cost_status"] = "confirmed"
+            job["actual_cost_cents"] = 0
+            if self.on_failed:
+                self.on_failed(job)
+            self.update_job(job)
+            return
         except Exception as error:
             job["status"] = "unknown_submit"
-            job["error"] = f"提交异常，需人工核实：{str(error)[:300]}"
+            job["error"] = f"提交异常，需人工核实：{redact_secret_text(str(error))[:300]}"
             job["cost_status"] = "unknown"
             self.update_job(job)
             return
@@ -54,10 +70,10 @@ class Worker:
 
     def _poll(self, job):
         try:
-            provider = self.provider_for(job.get("provider"))
+            provider = self.provider_for(job)
             result = provider.poll(job.get("provider_task_id"), job)
         except Exception as error:
-            job["error"] = f"轮询失败：{str(error)[:300]}"
+            job["error"] = f"轮询失败：{redact_secret_text(str(error))[:300]}"
             self.update_job(job)
             return
         self._apply(job, result)
