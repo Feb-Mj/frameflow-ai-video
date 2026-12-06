@@ -1637,4 +1637,9 @@ dialog .actions {
 .chip-list{margin-top:10px}
 .legacy-fields{margin:8px 0 12px;padding:8px 10px;border:1px dashed var(--line);border-radius:8px}
 .legacy-fields summary{cursor:pointer;font-size:12px;color:var(--muted)}
+.ref-pill{gap:6px;padding-right:4px}
+.ref-remove{border:0;background:transparent;color:var(--muted);padding:0 4px;min-height:0;font-size:13px;line-height:1;border-radius:4px}
+.ref-remove:hover:not(:disabled){background:#3a2723;color:#ffac8f;border-color:transparent}
+.task-filters{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:0 0 14px}
+.task-filters select{min-width:150px;max-width:240px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);color:var(--text);font-size:12px}
 @media(max-width:760px){.compare-grid,.default-roles-grid{grid-template-columns:1fr}.lightbox,.compare-modal,.detail-modal{width:calc(100vw - 16px);padding:18px}}

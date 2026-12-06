@@ -121,28 +121,66 @@ class OpenAICompatProvider(Provider):
         params.update({"model": model})
         return params
 
+    def _cost_meta(self):
+        if self._local():
+            return {"cost_status": "confirmed", "actual_cost_cents": 0}
+        return {"cost_status": "unknown"}
+
+    def _build_text_prompt(self, job):
+        parts = [str(job.get("prompt") or "").strip()]
+        params = job.get("parameters") or {}
+        brief = params.get("brief")
+        if isinstance(brief, dict):
+            lines = []
+            for label, key in [("视频主题", "topic"), ("目标受众", "audience"), ("视觉风格", "style"),
+                               ("固定视觉锚点", "style_anchor"), ("画幅", "ratio"), ("目标时长(秒)", "duration")]:
+                val = brief.get(key)
+                if val not in (None, ""):
+                    lines.append(f"- {label}：{val}")
+            if lines:
+                parts.append("任务书：\n" + "\n".join(lines))
+        if params.get("script"):
+            parts.append("已定稿脚本：\n" + str(params["script"]).strip())
+        if job.get("kind") == "review":
+            review_lines = []
+            if params.get("visual"):
+                review_lines.append(f"- 分镜画面描述：{params['visual']}")
+            if params.get("narration"):
+                review_lines.append(f"- 镜头旁白：{params['narration']}")
+            if isinstance(params.get("checks"), list) and params["checks"]:
+                review_lines.append("- 检查项：" + "、".join(str(c) for c in params["checks"]))
+            if review_lines:
+                parts.append("核对基准：\n" + "\n".join(review_lines))
+        return "\n\n".join(part for part in parts if part)
+
     def submit(self, job, request_id):
         kind = job.get("kind")
         headers = self._headers()
+        cost = self._cost_meta()
         if kind in ("text", "review"):
+            prompt_text = self._build_text_prompt(job)
             if kind == "review":
-                content = [{"type": "text", "text": job.get("prompt", "")}]
-                reference = self.reference_data_uri(job)
+                content = [{"type": "text", "text": prompt_text}]
+                reference = self.reference_data_uri(job, images_only=True)
                 if reference:
                     content.append({"type": "image_url", "image_url": {"url": reference}})
                 user_content = content
             else:
-                user_content = job.get("prompt", "")
+                user_content = prompt_text
             payload = self._payload(job)
             payload["messages"] = [
                 {"role": "system", "content": "你是视频制作助手。严格按用户要求输出，不添加寒暄。"},
                 {"role": "user", "content": user_content},
             ]
             _, data = http_json(self._endpoint() + "/chat/completions", payload, headers)
-            text = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+            raw_content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+            if isinstance(raw_content, list):
+                text = "\n".join(str(part.get("text", "")) for part in raw_content if isinstance(part, dict) and part.get("text")).strip()
+            else:
+                text = str(raw_content or "").strip()
             if not text:
                 raise ProviderError("供应商未返回文本")
-            return {"status": "completed", "text": text}
+            return {"status": "completed", "text": text, **cost}
         if kind == "audio":
             payload = self._payload(job)
             payload.update(input=job.get("prompt", ""), voice=payload.get("voice", "alloy"))
@@ -152,7 +190,7 @@ class OpenAICompatProvider(Provider):
                 with urllib.request.urlopen(request, timeout=120) as response:
                     raw = response.read()
                     ext, mime = detect_media_format(raw, response.headers.get("Content-Type", ""), ".mp3", "audio/mpeg")
-                    return {"status": "completed", "content": raw, "ext": ext, "mime": mime}
+                    return {"status": "completed", "content": raw, "ext": ext, "mime": mime, **cost}
             except urllib.error.HTTPError as error:
                 raise ProviderError("语音接口 HTTP " + str(error.code)) from error
             except (urllib.error.URLError, TimeoutError, OSError) as error:
@@ -167,13 +205,13 @@ class OpenAICompatProvider(Provider):
             if item.get("b64_json"):
                 raw = base64.b64decode(item["b64_json"])
                 ext, mime = detect_media_format(raw, "", ".png", "image/png")
-                return {"status": "completed", "content": raw, "ext": ext, "mime": mime}
+                return {"status": "completed", "content": raw, "ext": ext, "mime": mime, **cost}
             if item.get("url"):
                 try:
                     with urllib.request.urlopen(item["url"], timeout=60) as response:
                         raw = response.read()
                         ext, mime = detect_media_format(raw, response.headers.get("Content-Type", ""), ".png", "image/png")
-                        return {"status": "completed", "content": raw, "ext": ext, "mime": mime}
+                        return {"status": "completed", "content": raw, "ext": ext, "mime": mime, **cost}
                 except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as error:
                     raise ProviderError("下载生成图片失败：" + redact_secret_text(str(error))) from error
             raise ProviderError("图像响应缺少 b64_json/url")

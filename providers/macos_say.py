@@ -17,7 +17,10 @@ class MacSayProvider(Provider):
         say = shutil.which("say")
         if not say:
             return []
-        result = subprocess.run([say, "-v", "?"], capture_output=True, text=True, timeout=10, check=False)
+        try:
+            result = subprocess.run([say, "-v", "?"], capture_output=True, text=True, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return []
         if result.returncode != 0:
             return []
         zh_voices = []
@@ -66,4 +69,5 @@ class MacSayProvider(Provider):
                                     capture_output=True, text=True, timeout=120, check=False)
             if result.returncode != 0:
                 raise ProviderError("afconvert 转换失败：" + result.stderr[:200])
-            return {"status": "completed", "content": wav.read_bytes(), "ext": ".wav", "mime": "audio/wav"}
+            return {"status": "completed", "content": wav.read_bytes(), "ext": ".wav", "mime": "audio/wav",
+                    "cost_status": "confirmed", "actual_cost_cents": 0}
