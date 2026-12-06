@@ -28,13 +28,15 @@ def _slot_asset(shot, slot):
 
 
 def _subtitle_filter(path):
-    escaped = str(path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    escaped = str(path)
+    for old, new in (("\\", "\\\\"), (":", "\\:"), ("'", "\\'"), ("[", "\\["), ("]", "\\]"), (",", "\\,"), (";", "\\;")):
+        escaped = escaped.replace(old, new)
     return (f"subtitles=filename='{escaped}':"
             "force_style='FontName=PingFang SC,FontSize=20,PrimaryColour=&H00FFFFFF,"
             "BorderStyle=1,Outline=2,Shadow=0,Alignment=2,MarginV=80'")
 
 
-def build_command(project, data_dir, output_path, ffmpeg="ffmpeg", subtitles_path=None):
+def build_command(project, data_dir, output_path, ffmpeg="ffmpeg", subtitles_path=None, verify_files=False):
     """Build a deterministic audio/video command from the active timeline."""
     width, height = SIZES.get(project.get("brief", {}).get("ratio"), SIZES["9:16"])
     shots = [s for s in project.get("shots", []) if not s.get("archived")]
@@ -52,12 +54,13 @@ def build_command(project, data_dir, output_path, ffmpeg="ffmpeg", subtitles_pat
         if not picture:
             raise ValueError(f"镜头「{shot.get('title')}」缺少画面")
         picture_path = Path(data_dir) / "media" / picture["file"]
+        if verify_files and not picture_path.is_file():
+            raise ValueError(f"镜头「{shot.get('title')}」的画面素材文件缺失：{picture['file']}")
         video_input = input_index
         input_index += 1
         if picture.get("mime", "").startswith("image/"):
-            # Only still images may use -loop 1. Applying it to MP4/MOV can
-            # confuse demuxers and produce invalid or frozen video streams.
-            inputs += ["-loop", "1", "-t", str(duration), "-i", str(picture_path)]
+            # Explicit 30fps matches zoompan fps=30 so still shots keep exact duration.
+            inputs += ["-loop", "1", "-framerate", "30", "-t", str(duration), "-i", str(picture_path)]
             filters.append(
                 f"[{video_input}:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
                 f"crop={width}:{height},setsar=1,"
@@ -77,7 +80,10 @@ def build_command(project, data_dir, output_path, ffmpeg="ffmpeg", subtitles_pat
         audio_input = input_index
         input_index += 1
         if voice:
-            inputs += ["-i", str(Path(data_dir) / "media" / voice["file"])]
+            voice_path = Path(data_dir) / "media" / voice["file"]
+            if verify_files and not voice_path.is_file():
+                raise ValueError(f"镜头「{shot.get('title')}」的配音文件缺失：{voice['file']}")
+            inputs += ["-i", str(voice_path)]
             filters.append(
                 f"[{audio_input}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
                 f"apad,atrim=duration={duration},asetpts=PTS-STARTPTS[a{index}]"
@@ -95,14 +101,16 @@ def build_command(project, data_dir, output_path, ffmpeg="ffmpeg", subtitles_pat
     audio_out = "voice"
     bgm = project.get("bgm_asset")
     if bgm:
+        bgm_path = Path(data_dir) / "media" / bgm["file"]
+        if verify_files and not bgm_path.is_file():
+            raise ValueError(f"背景音乐文件缺失：{bgm['file']}")
         bgm_input = input_index
-        inputs += ["-stream_loop", "-1", "-t", str(total_duration), "-i",
-                   str(Path(data_dir) / "media" / bgm["file"])]
+        inputs += ["-stream_loop", "-1", "-t", str(total_duration), "-i", str(bgm_path)]
         filters.append(
             f"[{bgm_input}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
             f"volume=0.18,atrim=duration={total_duration},asetpts=PTS-STARTPTS[bgm]"
         )
-        filters.append("[voice][bgm]amix=inputs=2:duration=first:dropout_transition=0,"
+        filters.append("[voice][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
                        "alimiter=limit=0.95[aout]")
         audio_out = "aout"
 
@@ -154,7 +162,7 @@ def render_project(project, data_dir, output_path, config=None):
                                              dir=output_path.parent, delete=False) as handle:
                 handle.write(_srt(project))
                 subtitle_path = Path(handle.name)
-        command = build_command(project, data_dir, output_path, ffmpeg, subtitle_path)
+        command = build_command(project, data_dir, output_path, ffmpeg, subtitle_path, verify_files=True)
         result = subprocess.run(command, capture_output=True, text=True, timeout=1800, check=False)
         if result.returncode != 0:
             return {"ok": False, "error": result.stderr[-2000:]}

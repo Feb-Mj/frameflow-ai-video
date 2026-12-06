@@ -223,3 +223,16 @@
 | 2026-12-06 21:41 | 验证 | test_workflow.py | 25项隔离回归全部通过(7.37s，含真实macos_say合成WAV与Mock异步视频队列)；--guard通过；jsc语法校验待执行 |
 | 2026-12-06 21:42 | 验证 | web/app.js | macOS JavaScriptCore(jsc)语法校验通过(rc=0) |
 | 2026-12-06 21:42 | 版本 | Git v0.3.1 | 准备执行--release v0.3.1打包本地最近3个版本(v0.1.1-baseline、v0.2.0、v0.3.1)，不自动推送GitHub |
+| 2026-12-06 22:08 | 修改 | providers/base.py | v0.3.2：reference_data_uri新增images_only与keyframe_asset_id兜底回退、20MB视觉大小上限拦截，防止MP4原文发往image_url |
+| 2026-12-06 22:08 | 修改 | providers/openai_compat.py | v0.3.2：编剧/分镜/预检真实注入任务书brief、脚本script与核查项，兼容list消息内容，明确本地0元confirmed与远端unknown费用状态 |
+| 2026-12-06 22:08 | 修改 | providers/cloud_media.py | v0.3.2：新增extra_headers请求头透传、异步生图与自定义result_url_path、{task_id} URL编码、按kind推导默认媒体类型与多路径错误提取 |
+| 2026-12-06 22:08 | 修改 | providers/macos_say.py | v0.3.2：list_models包裹subprocess异常容错，submit显式返回0元confirmed费用状态 |
+| 2026-12-06 22:08 | 修改 | worker.py | v0.3.2：on_completed异常捕获转failed防任务卡死、后台轮询指数退避(respect_backoff)、无实付金额时不伪造confirmed |
+| 2026-12-06 22:09 | 修改 | render.py | v0.3.2：静图补-framerate 30、BGM混音改normalize=0、字幕路径补转义方括号/逗号/分号、渲染前verify_files缺文件显式报错 |
+| 2026-12-06 22:10 | 修改 | server.py | v0.3.2：probe_media读ffprobe_path、剥离think与markdown JSON围栏并拒非法JSON、copy_from独立克隆参考图、增remove_reference与roles_bulk、default_roles/model_defaults双向同步、远程切本地清旧key_ref、cloud_media占位符与extra_headers校验、提交前0元失败重试入队与取消调用provider.cancel()、provider_for_job抛PreSubmitError |
+| 2026-12-06 22:12 | 修改 | web/app.js、web/style.css | v0.3.2：参考图×移除、全归档/空库boot兜底、故事板防叠音与停止连播、任务中心三维筛选与unknown_submit提示/重试入队、批次实时总价与付费确认显隐、预设切换防残留、extra_headers表单、save-default-roles同步当前项目 |
+| 2026-12-06 22:12 | 修改 | ../启动视频工作台.command | v0.3.2：健康检查校验响应含"frameflow"标识，避免8765端口被其他服务误复用 |
+| 2026-12-06 22:14 | 修改 | test_workflow.py | v0.3.2：新增3组隔离回归用例(共28项)覆盖上下文注入/围栏/预检回退、参考图复制移除/默认同步/请求头、队列容错退避/重试取消/渲染修复与前端契约 |
+| 2026-12-06 22:16 | 修改 | 使用说明.md、待完成与后续执行清单.md、AI接手说明.md、迭代升级说明.md、AI台账.md | 同步v0.3.2全部修复与体验优化文档口径及台账记录 |
+| 2026-12-06 22:16 | 验证 | test_workflow.py、web/app.js | 28项隔离回归全部通过(9.82s)、--guard白名单通过、macOS jsc语法校验通过(rc=0) |
+| 2026-12-06 22:17 | 版本 | Git v0.3.2 | 准备执行--release v0.3.2打包本地最近3个版本(v0.2.0、v0.3.1、v0.3.2)，不自动推送GitHub |

@@ -6,10 +6,10 @@
 
 ## 一、当前交付基线（接手前必读）
 
-- **代码与数据状态**：应用版本 `v0.3.1`，M1～M6 已全部实现并清零 `v0.3.0` 审查缺陷（B1～B12），25 个隔离回归与 `--guard` 全部通过，数据库 `schema_version=2`。真实库迁移前备份在 `backups/2026-12-06-v0.1.1/` 与 `backups/2026-12-06-v0.1.1-media/`。真实用户数据位于 `data/frameflow.sqlite3` 与 `data/media/`（当前含示例项目“一杯咖啡的清晨”，严禁清空或拿真实库跑测试）。
-- **本轮交付总结**：已完整打通自助式云端 API 与本地模型全协议接入中心（`openai_compat` + `cloud_media` 视频/异步媒体 + `macos_say` 音色扫描 + 局域网本地模型），新增在线拉取模型清单 `/api/models/discover`、本机扫描 `/api/system/runtime` 与预算/FFmpeg 界面设置 `/api/settings/limits`。
-- **运行环境**：macOS 本地独立运行，仅需 Python 3.9+ 标准库（系统 `/usr/bin/python3` 3.9.6 已实测通过），监听 `http://127.0.0.1:8765`；唯一双击启动入口为外层 `/Users/majian/视频流/启动视频工作台.command`（已支持检测 8765 已运行时直接打开浏览器）。本机当前无 `ffmpeg`/`ffprobe`/`Homebrew`；`/usr/bin/say` 已真实合成 WAV 通过回归，`/usr/local/bin/ollama` 存在但未启动。云端 API Key 未配置。
-- **Git 现状提示**：已通过 `--release v0.3.1` 维护本地最近 3 个版本；因本地与 `origin/main` 分叉，推送需待用户明确确认后再执行 `--release` 给出的同步指令。
+- **代码与数据状态**：应用版本 `v0.3.2`，M1～M6 及 `v0.3.2` 全量审查检出的 16 项实操缺陷与体验优化已全部实现，28 个隔离回归与 `--guard` 全部通过，数据库 `schema_version=2`。真实库迁移前备份在 `backups/2026-12-06-v0.1.1/` 与 `backups/2026-12-06-v0.1.1-media/`。真实用户数据位于 `data/frameflow.sqlite3` 与 `data/media/`（当前含示例项目“一杯咖啡的清晨”，严禁清空或拿真实库跑测试）。
+- **本轮交付总结（v0.3.2）**：修复了编剧/分镜/预检上下文注入与 Markdown JSON 围栏解析、视觉预检 MP4 回退关键帧、项目复制参考图独立克隆与移除参考图、全归档启动兜底、`roles_bulk` 与 `default_roles`/`model_defaults` 双向同步、`worker` 回调容错/轮询指数退避/提交前 0 元失败重试/取消通知、`cloud_media` 异步生图与 `extra_headers`、远程切本地清旧凭据、`probe_media` 读取 `ffprobe_path`、`render.py` 帧率/混音/字幕转义、故事板连播防叠音与停止按钮、任务中心三维筛选与批次实时总价试算，并加固了根目录 `启动视频工作台.command` 的 `frameflow` 标识核验。
+- **运行环境**：macOS 本地独立运行，仅需 Python 3.9+ 标准库（系统 `/usr/bin/python3` 3.9.6 已实测通过），监听 `http://127.0.0.1:8765`；唯一双击启动入口为外层 `/Users/majian/视频流/启动视频工作台.command`（已校验 `/api/health` 返回 `"frameflow"` 标识后自动打开浏览器）。本机当前无 `ffmpeg`/`ffprobe`/`Homebrew`；`/usr/bin/say` 已真实合成 WAV 通过回归，`/usr/local/bin/ollama` 存在但未启动。云端 API Key 未配置。
+- **Git 现状提示**：已通过 `--release v0.3.2` 维护本地最近 3 个版本（`v0.2.0`、`v0.3.1`、`v0.3.2`）；因本地与 `origin/main` 分叉，推送需待用户明确确认后再执行 `--release` 给出的同步指令。
 - **已生效的硬门禁（切勿绕过）**：
   1. **目录与文件白名单门禁**：`test_workflow.py` 内置 `check_workspace_hygiene()`，外层只允许 `AGENTS.md`、`启动视频工作台.command` 与本主项目目录；主项目文档锁定 6 份（`README.md` 为 <=15 行静态首页禁改，其余只改既有 5 份归口文档），代码入口锁定 `AGENTS.md` 第 13 条列表。任何私自新建的 `.md`、平行脚本、`*2.*`、`*副本*` 都会直接令回归与提交报错失败。
   2. **固定测试沙盒**：`test_workflow.py` 固定覆写单一目录 `_tmp/latest-regression/`，严禁改回随机后缀目录。
@@ -28,7 +28,7 @@
 python3 -B "/Users/majian/视频流/2026-12-05-AI视频工作台/test_workflow.py" --install-hooks
 python3 -B "/Users/majian/视频流/2026-12-05-AI视频工作台/test_workflow.py" --guard
 
-# 2. 运行隔离回归测试（25个用例，测试产物仅覆写 _tmp/latest-regression/）
+# 2. 运行隔离回归测试（28个用例，测试产物仅覆写 _tmp/latest-regression/）
 python3 -B "/Users/majian/视频流/2026-12-05-AI视频工作台/test_workflow.py"
 
 # 3. 可选前端语法检查（若当前环境装有 node）
@@ -74,19 +74,19 @@ command -v node >/dev/null 2>&1 && node --check "/Users/majian/视频流/2026-12
 
 ---
 
-## 三、现行代码核心结构与 API 速查（v0.3.1）
+## 三、现行代码核心结构与 API 速查（v0.3.2）
 
-- **模型库（v0.3.1）**：`settings.model_library` 保存全局模型，`settings.model_defaults` 保存岗位默认模型；不升 schema。模型字段含 access(remote/local)、protocol(`openai_compat`/`cloud_media`/`macos_say`)、endpoint、model、capabilities、key_ref、连接状态。原始 Key 只进钥匙串，API 仅返回 `key_ready`/`auth_mode`；已存 Key 不回传，临时探测 Key 仅驻内存绝不落盘。
-- **模型接口（已全部落地）**：`GET /api/models`、`GET /api/models/presets`、`POST /api/models/discover`、`POST /api/models/create|update|archive|restore`、`POST /api/models/test`、`POST /api/models/defaults`、`POST /api/model-keys`（支持更新与删除）、`GET /api/system/runtime`、`POST /api/settings/limits`。归档模型被默认、岗位或未终结任务引用时返回 409。
-- **调用兼容**：岗位绑定 `model_id`，任务冻结 `provider_snapshot`。`worker.py` 通过 `provider_for_job(job)` 优先按快照解析，发包前错误抛出 `PreSubmitError`（记 0 费用 `failed`，不占 `unknown`），旧任务仍按 `provider` 走 `config.local.json`。
-- **协议覆盖**：`openai_compat`（文本/分镜/生图/配音/预检）、`cloud_media`（生图/异步视频/配音，打通动态镜头岗位）、`macos_say`（零成本本机音色扫描配音），支持本机回环与私网局域网服务。
+- **模型库（v0.3.2）**：`settings.model_library` 保存全局模型，`settings.model_defaults` 与 `settings.default_roles` 双向同步保存岗位默认模型；不升 schema。模型字段含 access(remote/local)、protocol(`openai_compat`/`cloud_media`/`macos_say`)、endpoint、model、capabilities、key_ref、连接状态及 `cloud_media` 专属 `poll_endpoint`/`extra_headers` 等。原始 Key 只进钥匙串，远程切本地自动清除旧 `key_ref`，API 仅返回 `key_ready`/`auth_mode`；已存 Key 不回传，临时探测 Key 仅驻内存绝不落盘。
+- **模型接口（已全部落地）**：`GET /api/models`、`GET /api/models/presets`、`POST /api/models/discover`、`POST /api/models/create|update|archive|restore`、`POST /api/models/test`、`POST /api/models/defaults`、`POST /api/model-keys`（支持更新与删除）、`GET /api/system/runtime`、`POST /api/settings/limits`。归档模型被默认、默认岗位、项目岗位或未终结任务引用时返回 409。
+- **调用兼容与队列健壮性**：岗位绑定 `model_id`，任务冻结 `provider_snapshot`。`worker.py` 通过 `provider_for_job(job)` 优先按快照解析，支持异步轮询指数退避与完成回调异常兜底，发包前错误抛出 `PreSubmitError`（记 0 费用 `failed`，支持在任务中心一键重试入队，不占 `unknown`），取消运行中任务尽力调用 `provider.cancel()`，旧任务仍按 `provider` 走 `config.local.json`。
+- **协议覆盖**：`openai_compat`（编剧/分镜上下文注入、视觉预检视频自动回退关键帧、生图/配音）、`cloud_media`（同步/异步生图、异步视频、配音、`extra_headers` 自定义请求头与 `{task_id}` 校验）、`macos_say`（零成本本机音色扫描配音），支持本机回环与私网局域网服务。
 
 
 - **当前表结构（schema 2）**：`meta(key,value)`、`projects(id,name,updated_at,summary_json,document)`、`jobs(...)`、`assets(...)`、`settings(key,value)`。jobs/assets 独立读写，不再随项目编辑全表重写。
 - **核心接口**：
   - `GET /api/health`：健康状态、版本、数据目录与 `local-dual` 模式；`GET /api/budget`：全库当日三态费用与限额。
-  - `GET /api/projects`、`POST /api/projects`、`GET /api/projects/{id}`：项目列表、新建与详情（含派生 `binding_valid`、`cost_summary`）。
-  - `POST /api/projects/{id}/{action}`（JSON 必带 `rev`，冲突返 `409`）：支持任务书、脚本、分镜编排、岗位、批次、任务状态、候选评分/采用/归档、多轨/BGM、文本结果保存/预览/应用、审核等动作。
+  - `GET /api/projects`、`POST /api/projects`（`copy_from` 独立克隆参考图文件与资产 ID）、`GET /api/projects/{id}`：项目列表、新建与详情（含派生 `binding_valid`、`cost_summary`）。
+  - `POST /api/projects/{id}/{action}`（JSON 必带 `rev`，冲突返 `409`）：支持任务书、`remove_reference`、脚本、分镜编排、岗位/`roles_bulk`、批次、任务状态（含零扣费失败重试 `queued`）、候选评分/采用/归档、多轨/BGM、文本结果保存/预览/应用（自动剥离 `<think>` 与 Markdown 围栏）、审核等动作。
   - `POST /api/projects/{id}/upload?name=...&rev=...&target=candidate|final|reference|bgm&shot_id=...&job_id=...`：流式上传。
   - `GET /api/projects/{id}/tasks`（任务包 v2）、`/subtitles`（SRT）、`/export`（ZIP 交接包）、`GET /media/asset_xxxx.ext`（支持 HTTP Range）。
   - `POST /api/projects/{id}/render`：确认后本地渲染；执行期间不持全局锁，回写前校验 `rev` 与 `cut_revision`。
@@ -95,8 +95,8 @@ command -v node >/dev/null 2>&1 && node --check "/Users/majian/视频流/2026-12
 
 ## 四、可直接复制发给下一位 AI 的开工提示词
 
-> 请接手 `/Users/majian/视频流/` 内的独立本地 AI 视频工作台（FrameFlow），当前基线为 `v0.3.1`（M1～M6 已全部完成，含自助式云端 API 与本地模型全协议接入中心，25 项隔离回归通过，数据库 `schema_version=2`）。不要重做已完成的 M1～M6。
-> 1. 先完整阅读 `/Users/majian/视频流/AGENTS.md`，再读 `2026-12-05-AI视频工作台/AI接手说明.md`、`待完成与后续执行清单.md` 和 `迭代升级说明.md`，对照现有 `server.py`、`worker.py`、`providers/`、`web/` 与 `test_workflow.py`。
+> 请接手 `/Users/majian/视频流/` 内的独立本地 AI 视频工作台（FrameFlow），当前基线为 `v0.3.2`（M1～M6 及 `v0.3.2` 全部 16 项实操缺陷修复与体验优化已完成，28 项隔离回归通过，数据库 `schema_version=2`）。不要重做已完成的 M1～M6 与 `v0.3.2`。
+> 1. 先完整阅读 `/Users/majian/视频流/AGENTS.md`，再读 `2026-12-05-AI视频工作台/AI接手说明.md`、`待完成与后续执行清单.md` 和 `迭代升级说明.md`，对照现有 `server.py`、`worker.py`、`render.py`、`providers/`、`web/` 与 `test_workflow.py`。
 > 2. 所有开发、测试与说明必须在 `/Users/majian/视频流/` 内完成，严禁新建白名单外的 `.md` 文档、平行脚本或副本目录（`test_workflow.py --guard` 与 Git 钩子会硬拦截违规文件与漏记 `AI台账.md` 的提交，严禁 `--no-verify`）。保护好 `data/` 真实用户数据，不要擅自清理 `_tmp/` 既有日志，回归测试只覆写 `_tmp/latest-regression/`。
-> 3. 先执行 `AI接手说明.md` 第二节第 1 步的自检与 25 项回归命令，再根据用户的实际扩展需求（如对接新云端平台、接入真实 `ffmpeg` 后验证实拍成片、项目包安全回导等）推进，改后同步补齐回归测试与 `AI台账.md`。
+> 3. 先执行 `AI接手说明.md` 第二节第 1 步的自检与 28 项回归命令，再根据用户的实际扩展需求（如对接新云端平台、接入真实 `ffmpeg` 后验证实拍成片、项目包安全回导等）推进，改后同步补齐回归测试与 `AI台账.md`。
 > 4. 里程碑完成后使用 `python3 -B test_workflow.py --release vX.Y.Z "..."` 打包版本（保持本地与 GitHub 最近 3 个版本），推送前须先与我确认。

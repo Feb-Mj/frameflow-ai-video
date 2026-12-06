@@ -130,18 +130,37 @@ class Provider:
         self.config = config or {}
         self.data_dir = None
 
-    def reference_data_uri(self, job):
-        """Return an adopted/reference asset as a data URI without leaking paths."""
-        asset_id = (job or {}).get("reference_asset_id") or ""
-        if not self.data_dir or not re.fullmatch(r"asset_[a-f0-9]{12}", asset_id):
-            return ""
+    def _asset_path_and_mime(self, asset_id):
+        if not self.data_dir or not re.fullmatch(r"asset_[a-f0-9]{12}", str(asset_id or "")):
+            return None, ""
         matches = sorted((Path(self.data_dir) / "media").glob(asset_id + ".*"))
         if not matches:
-            return ""
+            return None, ""
         path = matches[0]
-        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        if path.suffix.lower() == ".m4a":
-            mime = "audio/mp4"
+        ext_map = {
+            ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+            ".mp4": "video/mp4", ".mov": "video/quicktime", ".mp3": "audio/mpeg",
+            ".wav": "audio/wav", ".m4a": "audio/mp4",
+        }
+        mime = ext_map.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        return path, mime
+
+    def reference_data_uri(self, job, images_only=False):
+        """Return an adopted/reference asset as a data URI without leaking paths."""
+        asset_id = (job or {}).get("reference_asset_id") or ""
+        path, mime = self._asset_path_and_mime(asset_id)
+        if images_only:
+            if path and not mime.startswith("image/"):
+                fallback_id = ((job or {}).get("parameters") or {}).get("keyframe_asset_id") or ""
+                fb_path, fb_mime = self._asset_path_and_mime(fallback_id)
+                if fb_path and fb_mime.startswith("image/"):
+                    path, mime = fb_path, fb_mime
+                else:
+                    raise PreSubmitError("当前镜头采用的是视频且未采用关键帧图片，视觉预检仅支持图片输入；请先采用关键帧或人工审看")
+            if path and path.stat().st_size > 20 * 1024 * 1024:
+                raise PreSubmitError("视觉预检参考图超过 20MB 上限，请先压缩")
+        if not path:
+            return ""
         return f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode("ascii")
 
     def generation_prompt(self, job):

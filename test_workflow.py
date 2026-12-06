@@ -9,6 +9,7 @@ Usage:
 """
 import argparse
 import base64
+import copy
 import importlib.util
 import io
 import json
@@ -1566,7 +1567,7 @@ class WorkflowTest(unittest.TestCase):
     def test_frontend_contract_and_version(self):
         code, health = self.req("/api/health")
         self.check("健康检查", code, 200)
-        self.check("应用版本0.3.1", health["version"], "0.3.1")
+        self.check("应用版本0.3.2", health["version"], "0.3.2")
         self.check("双模运行标识", health["mode"], "local-dual")
         js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
         for needle in ["style_anchor: v.style_anchor", 'mode: form.querySelector(`[name="mode-${role.id}"]`)',
@@ -1575,13 +1576,292 @@ class WorkflowTest(unittest.TestCase):
                        "toggle-archived-projects", "toggle-archived-candidates", "upload-bgm",
                        'role-model-select-${r.id}', 'model_id: form.querySelector(\'[name="model_id"]\')',
                        'uploadFile(el.dataset.id, el.dataset.job, false, "candidate")',
-                       "discover-models", "restore-model", "role-default", "edit-limits"]:
+                       "discover-models", "restore-model", "role-default", "edit-limits",
+                       "remove-reference", "stop-animatic", "data-task-filter",
+                       "batch-total-preview", "batch-paid-confirm", "roles_bulk",
+                       "parseExtraHeaders", "当前无活跃项目，已自动显示归档项目"]:
             self.check("前端契约 " + needle, needle in js, True)
         self.check("修复岗位卡片重复id", 'id="model-${r.id}"' in js, False)
         source = (ROOT / "server.py").read_text(encoding="utf-8")
         self.check("save_project不再全表删除jobs", "DELETE FROM jobs WHERE project_id" in source, False)
         self.check("save_project不再全表删除assets", 'DELETE FROM assets WHERE project_id=?"' in source, False)
         self.check("render执行不持全局锁", "never hold the global" in source, True)
+        launcher = (WORKSPACE / "启动视频工作台.command").read_text(encoding="utf-8")
+        self.check("启动脚本核验frameflow标识", '"frameflow"' in launcher, True)
+
+    def test_v032_prompts_storyboard_fences_and_review_keyframe(self):
+        from providers.base import PreSubmitError
+
+        captured = []
+
+        class MockPromptHandler(server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                captured.append(body)
+                resp = json.dumps({"choices": [{"message": {"content": [{"type": "text", "text": "第一行"}, {"type": "text", "text": "第二行"}]}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        srv = server.ThreadingHTTPServer(("127.0.0.1", 0), MockPromptHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            provider = OpenAICompatProvider({"endpoint": f"http://127.0.0.1:{srv.server_port}/v1", "model": "local-llm"})
+            provider.data_dir = TEST_DIR
+            writer_res = provider.submit({
+                "kind": "text", "role_id": "writer", "prompt": "撰写脚本",
+                "parameters": {"brief": {"topic": "咖啡清晨", "audience": "年轻人", "style": "自然光", "style_anchor": "陶瓷杯", "ratio": "9:16", "duration": 15}},
+            }, "req-w1")
+            self.check("兼容list结构文本响应", writer_res["text"], "第一行\n第二行")
+            self.check("本地模型返回0元confirmed", (writer_res["cost_status"], writer_res["actual_cost_cents"]), ("confirmed", 0))
+            writer_msg = captured[-1]["messages"][1]["content"]
+            self.check("编剧提示词注入任务书主题与锚点", "咖啡清晨" in writer_msg and "陶瓷杯" in writer_msg, True)
+
+            provider.submit({
+                "kind": "text", "role_id": "storyboard", "prompt": "拆镜头",
+                "parameters": {"brief": {"topic": "咖啡清晨"}, "script": "镜头一旁白\n镜头二旁白"},
+            }, "req-s1")
+            sb_msg = captured[-1]["messages"][1]["content"]
+            self.check("分镜提示词注入完整脚本", "镜头一旁白" in sb_msg and "镜头二旁白" in sb_msg, True)
+
+            fenced = "<think>内部思考</think>\n```json\n[{\"title\":\"开场\",\"visual\":\"窗边光\",\"narration\":\"早安\",\"duration\":3}]\n```"
+            parsed_rows = server.storyboard_result_rows({"result_text": fenced})
+            self.check("自动剥离think与markdown围栏", (len(parsed_rows), parsed_rows[0]["title"]), (1, "开场"))
+            with self.assertRaises(ValueError):
+                server.storyboard_result_rows({"result_text": '[{"title": "截断未闭合"'})
+
+            p = self.prepare_adopted("预检关键帧回退回归", duration=2)
+            shot = p["shots"][0]
+            keyframe_id = shot["slots"]["keyframe"]
+            code, p = self.upload_raw(p, shot, None, "动态.mp4", b"\x00\x00\x00\x18ftypisom" + b"\x00" * 32)
+            self.check("上传动态视频候选", code, 201)
+            clip_id = p["shots"][0]["candidates"][-1]["id"]
+            p = self.update(p, "select", {"shot_id": shot["id"], "asset_id": clip_id, "slot": "clip"})
+            p = self.configure(p, "reviewer", "vision-model")
+            p = self.update(p, "batch", {"role_id": "reviewer", "shot_ids": [shot["id"]], "unit_cost": 0})
+            review_job = next(j for j in p["jobs"] if j["role_id"] == "reviewer")
+            self.check("预检任务记录keyframe兜底ID", review_job["parameters"].get("keyframe_asset_id"), keyframe_id)
+            provider.submit(review_job, "req-rev1")
+            rev_content = captured[-1]["messages"][1]["content"]
+            self.check("预检视频自动回退发送关键帧图片", rev_content[1]["image_url"]["url"].startswith("data:image/png;base64,"), True)
+            self.check("预检文本注入分镜画面与核查项", "画面1" in rev_content[0]["text"] and "角色一致性" in rev_content[0]["text"], True)
+
+            no_kf_job = copy.deepcopy(review_job)
+            no_kf_job["parameters"]["keyframe_asset_id"] = None
+            with self.assertRaises(PreSubmitError):
+                provider.submit(no_kf_job, "req-rev2")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=3)
+
+    def test_v032_copy_refs_remove_ref_roles_sync_and_cloud_media_headers(self):
+        p1 = self.make_project("参考图源项目", duration=4)
+        code, p1 = self.upload_raw(p1, None, None, "参考A.png", PNG, target="reference")
+        self.check("上传参考图A", code, 201)
+        code, p1 = self.upload_raw(p1, None, None, "参考B.png", PNG, target="reference")
+        self.check("上传参考图B", code, 201)
+        self.check("源项目有2张参考图", len(p1["reference_assets"]), 2)
+
+        code, p2 = self.req("/api/projects", {"name": "参考图复制项目", "copy_from": p1["id"]})
+        self.check("复制项目成功", code, 201)
+        self.check("新项目独立拥有2张参考图", len(p2["reference_assets"]), 2)
+        p1_ids = {a["id"] for a in p1["reference_assets"]}
+        p2_ids = {a["id"] for a in p2["reference_assets"]}
+        self.check("复制参考图生成独立资产ID", p1_ids.isdisjoint(p2_ids), True)
+        self.check("复制参考图物理文件存在", all((TEST_DIR / "media" / a["file"]).is_file() for a in p2["reference_assets"]), True)
+
+        p2 = self.update(p2, "remove_reference", {"asset_id": p2["reference_assets"][0]["id"]})
+        self.check("移除新项目参考图剩1张", len(p2["reference_assets"]), 1)
+        _, p1_fresh = self.req(f"/api/projects/{p1['id']}")
+        self.check("源项目参考图未被抢占或删除", len(p1_fresh["reference_assets"]), 2)
+
+        code, mres = self.req("/api/models/create", {
+            "name": "同步测试模型", "provider_name": "Ollama", "access": "local",
+            "protocol": "openai_compat", "endpoint": "http://127.0.0.1:11434/v1",
+            "model": "qwen2.5:7b", "capabilities": ["text"],
+        })
+        self.check("创建本地文本模型", code, 201)
+        mid = mres["model"]["id"]
+        bulk_roles = copy.deepcopy(p2["roles"])
+        bulk_roles[0].update(model_id=mid, mode="api")
+        p2 = self.update(p2, "roles_bulk", {"roles": bulk_roles})
+        self.check("批量更新岗位落库", (p2["roles"][0]["model_id"], p2["roles"][0]["mode"]), (mid, "api"))
+        code, set_res = self.req("/api/settings", {"default_roles": p2["roles"]})
+        self.check("保存default_roles同步model_defaults", (code, set_res["defaults"].get("writer")), (200, mid))
+        p2_clear = copy.deepcopy(p2["roles"])
+        p2_clear[0].pop("model_id", None)
+        p2_clear[0].update(provider="待选择", model="", mode="manual")
+        p2 = self.update(p2, "roles_bulk", {"roles": p2_clear})
+        code, blocked = self.req("/api/models/archive", {"id": mid})
+        self.check("仅被默认岗位引用也禁止归档", code, 409)
+        code, _ = self.req("/api/models/defaults", {"defaults": {}})
+        self.check("清空defaults同步清空default_roles", code, 200)
+        code, _ = self.req("/api/models/archive", {"id": mid})
+        self.check("清空后允许归档", code, 200)
+
+        with mock.patch.object(server, "write_model_key"), \
+             mock.patch.object(server, "secret", return_value="sk-remote-old-key"):
+            code, rm = self.req("/api/models/create", {
+                "name": "切本地清Key", "provider_name": "云端", "access": "remote",
+                "protocol": "openai_compat", "endpoint": "https://example.invalid/v1",
+                "model": "m1", "capabilities": ["text"], "key": "sk-remote-old-key",
+            })
+            self.check("创建远程模型", code, 201)
+            code, switched = self.req("/api/models/update", {
+                "id": rm["model"]["id"], "name": "切本地清Key", "provider_name": "Ollama",
+                "access": "local", "protocol": "openai_compat",
+                "endpoint": "http://127.0.0.1:11434/v1", "model": "m1", "capabilities": ["text"],
+            })
+            self.check("远程改本地自动清旧key_ref", (code, switched["model"]["auth_mode"]), (200, "none"))
+
+        code, _ = self.req("/api/models/create", {
+            "name": "缺占位符", "provider_name": "媒体", "access": "local", "protocol": "cloud_media",
+            "endpoint": "http://127.0.0.1:8188/submit", "poll_endpoint": "http://127.0.0.1:8188/tasks/fixed",
+            "model": "v1", "capabilities": ["video"],
+        })
+        self.check("拒绝缺少task_id占位符的轮询地址", code, 400)
+        code, _ = self.req("/api/models/create", {
+            "name": "非法请求头", "provider_name": "媒体", "access": "local", "protocol": "cloud_media",
+            "endpoint": "http://127.0.0.1:8188/submit", "poll_endpoint": "http://127.0.0.1:8188/tasks/{task_id}",
+            "model": "v1", "capabilities": ["video"], "extra_headers": {"Authorization": "Bearer hack"},
+        })
+        self.check("拒绝覆盖受保护Authorization头", code, 400)
+
+        seen_headers = []
+
+        class AsyncImgHandler(server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                seen_headers.append(self.headers.get("X-DashScope-Async"))
+                raw = json.dumps({"output": {"task_id": "img-task-7"}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == "/tasks/img-task-7":
+                    raw = json.dumps({"output": {"task_status": "SUCCEEDED", "url": f"http://127.0.0.1:{self.server.server_port}/img.png"}}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(PNG)))
+                    self.end_headers()
+                    self.wfile.write(PNG)
+
+        srv = server.ThreadingHTTPServer(("127.0.0.1", 0), AsyncImgHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_port}"
+            cm = CloudMediaProvider({
+                "image_endpoint": base + "/submit", "poll_endpoint": base + "/tasks/{task_id}",
+                "task_id_path": "output.task_id", "status_path": "output.task_status",
+                "result_url_path": "output.url", "extra_headers": {"X-DashScope-Async": "enable"},
+                "model": "wanx-img",
+            })
+            sub = cm.submit({"kind": "image", "prompt": "晨光咖啡"}, "req-img-async")
+            self.check("cloud_media异步生图提交与自定义请求头", (sub["task_id"], seen_headers[-1]), ("img-task-7", "enable"))
+            polled = cm.poll("img-task-7", {"kind": "image"})
+            self.check("cloud_media异步生图轮询下载PNG", (polled["status"], polled["mime"], polled["content"]), ("completed", "image/png", PNG))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=3)
+
+    def test_v032_worker_resilience_retry_cancel_and_render_fixes(self):
+        jobs = [{"id": "job_ingest_err", "status": "queued", "provider": "mock",
+                 "request_id": "req_ie", "attempts": 0, "provider_task_id": ""}]
+
+        class GoodProvider:
+            def submit(self, job, request_id):
+                return {"status": "completed", "content": PNG, "ext": ".png", "mime": "image/png"}
+
+        def bad_ingest(_job, _result):
+            raise RuntimeError("模拟入库磁盘满")
+
+        Worker(lambda s: [j for j in jobs if j["status"] in s], lambda j: None,
+               lambda _j: GoodProvider(), on_completed=bad_ingest).step()
+        self.check("on_completed异常转failed不卡死", (jobs[0]["status"], "模拟入库磁盘满" in jobs[0]["error"]), ("failed", True))
+        self.check("无actual_cost_cents不伪造confirmed", jobs[0]["cost_status"], "unknown")
+
+        poll_calls = {"n": 0}
+        running_jobs = [{"id": "job_backoff", "status": "running", "provider": "mock",
+                         "request_id": "req_bo", "attempts": 1, "provider_task_id": "t-bo"}]
+
+        class SlowProvider:
+            def poll(self, task_id, job=None):
+                poll_calls["n"] += 1
+                return {"status": "running", "task_id": task_id}
+
+        w = Worker(lambda s: [j for j in running_jobs if j["status"] in s], lambda j: None, lambda _j: SlowProvider())
+        w.step(respect_backoff=True)
+        w.step(respect_backoff=True)
+        self.check("轮询退避抑制连续高频调用", poll_calls["n"], 1)
+
+        p = self.make_project("重试与取消回归", duration=4)
+        p = self.make_shots(p, 1)
+        p = self.configure(p, "writer", "test-w")
+        p = self.update(p, "role", {"role_id": "writer", "provider": "missing-p", "model": "test-w", "mode": "api"})
+        p = self.update(p, "batch", {"role_id": "writer", "unit_cost": 0, "confirm_paid": True})
+        job_id = p["jobs"][0]["id"]
+        Worker(server.load_queue_jobs, server.update_queue_job, server.provider_for_job).step()
+        _, p = self.req(f"/api/projects/{p['id']}")
+        self.check("缺供应商归类提交前0元失败", (p["jobs"][0]["status"], p["jobs"][0]["cost_status"], p["jobs"][0]["actual_cost_cents"]), ("failed", "confirmed", 0))
+        p = self.update(p, "job_status", {"job_id": job_id, "status": "queued"})
+        self.check("提交前0元失败API任务允许重试入队", (p["jobs"][0]["status"], p["jobs"][0]["cost_status"]), ("queued", "estimated"))
+
+        cancelled_ids = []
+
+        class CancelProvider:
+            def cancel(self, task_id):
+                cancelled_ids.append(task_id)
+
+        live = server.load_project(p["id"])
+        live["jobs"][0]["status"] = "running"
+        live["jobs"][0]["provider_task_id"] = "remote-task-88"
+        server.update_queue_job(live["jobs"][0])
+        _, p = self.req(f"/api/projects/{p['id']}")
+        with mock.patch.object(server, "provider_for_job", return_value=CancelProvider()):
+            p = self.update(p, "job_status", {"job_id": job_id, "status": "cancelled"})
+        self.check("取消运行中API任务通知provider.cancel", (p["jobs"][0]["status"], cancelled_ids), ("cancelled", ["remote-task-88"]))
+
+        proj = server.new_project("渲染细节回归")
+        shot = server.new_shot(0, "静图镜头", "画面", "旁白", 3)
+        shot["candidates"] = [{"id": "asset_111111111111", "file": "asset_111111111111.png", "mime": "image/png", "sha256": "1" * 64}]
+        shot["slots"]["keyframe"] = "asset_111111111111"
+        shot["selected"] = "asset_111111111111"
+        proj["shots"] = [shot]
+        proj["bgm_asset"] = {"id": "asset_222222222222", "file": "asset_222222222222.wav", "mime": "audio/wav", "sha256": "2" * 64}
+        cmd = render.build_command(proj, TEST_DIR, TEST_DIR / "out.mp4", "ffmpeg", subtitles_path=Path("/tmp/a[1],b;c.srt"))
+        self.check("静图补齐framerate 30", "-framerate" in cmd and "30" in cmd, True)
+        fc = cmd[cmd.index("-filter_complex") + 1]
+        self.check("BGM混音开启normalize=0", "normalize=0" in fc, True)
+        self.check("字幕路径转义方括号逗号分号", r"\[" in fc and r"\," in fc and r"\;" in fc, True)
+        with self.assertRaises(ValueError):
+            render.build_command(proj, TEST_DIR, TEST_DIR / "out.mp4", "ffmpeg", verify_files=True)
+
+        fake_bin = TEST_DIR / "fake-ffprobe-v032"
+        fake_bin.write_text('#!/usr/bin/env python3\nimport json\nprint(json.dumps({"format":{"duration":"7.25"},"streams":[{"width":640,"height":360}]}))\n', encoding="utf-8")
+        fake_bin.chmod(0o755)
+        with mock.patch.object(server, "load_config", return_value={"limits": {"ffprobe_path": str(fake_bin)}}):
+            probed = server.probe_media(TEST_DIR / "dummy.mp4", "video/mp4", ".mp4")
+        self.check("probe_media读取config中的ffprobe_path", (probed["duration_sec"], probed["width"], probed["height"]), (7.25, 640, 360))
 
     def test_workspace_guardrails_and_release_window(self):
         self.check("当前真实工作区符合唯一文件白名单", check_workspace_hygiene(), [])

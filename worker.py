@@ -26,6 +26,7 @@ class Worker:
         self.interval = interval
         self.stop_event = threading.Event()
         self.thread = None
+        self._poll_state = {}
         self._recover()
 
     def _recover(self):
@@ -35,12 +36,23 @@ class Worker:
                 job["error"] = "提交中断且未取得服务端任务 ID，禁止自动重提"
                 self.update_job(job)
 
-    def step(self):
+    def _schedule_poll(self, job_id):
+        entry = self._poll_state.get(job_id, {"count": 0, "next_at": 0.0})
+        count = entry["count"] + 1
+        delay = min(15.0, 2.5 * (1.5 ** min(count - 1, 5)))
+        self._poll_state[job_id] = {"count": count, "next_at": time.monotonic() + delay}
+
+    def step(self, respect_backoff=False):
         jobs = self.load_jobs(["queued", "submitting", "running"])
+        now_ts = time.monotonic()
         for job in jobs:
             if job.get("status") == "queued":
                 self._submit(job)
             elif job.get("status") == "running":
+                if respect_backoff:
+                    next_at = self._poll_state.get(job["id"], {}).get("next_at", 0.0)
+                    if now_ts < next_at:
+                        continue
                 self._poll(job)
 
     def _submit(self, job):
@@ -74,6 +86,7 @@ class Worker:
             result = provider.poll(job.get("provider_task_id"), job)
         except Exception as error:
             job["error"] = f"轮询失败：{redact_secret_text(str(error))[:300]}"
+            self._schedule_poll(job["id"])
             self.update_job(job)
             return
         self._apply(job, result)
@@ -87,22 +100,33 @@ class Worker:
             if not job["provider_task_id"]:
                 job["status"] = "unknown_submit"
                 job["error"] = "供应商未返回任务 ID，禁止自动重提"
+            else:
+                self._schedule_poll(job["id"])
             self.update_job(job)
             return
+        self._poll_state.pop(job["id"], None)
         if status == "completed":
             job["status"] = "completed"
             job["provider_task_id"] = job.get("provider_task_id") or ""
-            job["cost_status"] = result.get("cost_status", "confirmed")
             if result.get("actual_cost_cents") is not None:
-                job["actual_cost_cents"] = result["actual_cost_cents"]
+                job["actual_cost_cents"] = int(result["actual_cost_cents"])
+                job["cost_status"] = result.get("cost_status", "confirmed")
+            else:
+                job["cost_status"] = result.get("cost_status", "unknown")
             if result.get("text") is not None:
                 job["result_text"] = result["text"]
             if self.on_completed and (result.get("content") is not None or result.get("text") is not None):
-                # The callback may have attached a newly ingested asset. Persist
-                # that updated job, never the stale pre-callback dictionary.
-                updated = self.on_completed(job, result)
-                if isinstance(updated, dict):
-                    job = updated
+                try:
+                    # The callback may have attached a newly ingested asset. Persist
+                    # that updated job, never the stale pre-callback dictionary.
+                    updated = self.on_completed(job, result)
+                    if isinstance(updated, dict):
+                        job = updated
+                except Exception as error:
+                    job["status"] = "failed"
+                    job["error"] = f"结果入库失败：{redact_secret_text(str(error))[:300]}"
+                    if self.on_failed:
+                        self.on_failed(job)
             self.update_job(job)
             return
         if status == "cancelled":
@@ -110,7 +134,7 @@ class Worker:
             self.update_job(job)
             return
         job["status"] = "failed"
-        job["error"] = str(result.get("error", "供应商执行失败"))[:2000]
+        job["error"] = redact_secret_text(str(result.get("error", "供应商执行失败")))[:2000]
         if self.on_failed:
             self.on_failed(job)
         self.update_job(job)
@@ -123,7 +147,7 @@ class Worker:
         def loop():
             while not self.stop_event.wait(self.interval):
                 try:
-                    self.step()
+                    self.step(respect_backoff=True)
                 except Exception as error:
                     print("worker loop error:", error, flush=True)
 

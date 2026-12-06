@@ -58,12 +58,24 @@ class CloudMediaProvider(Provider):
         return is_local_or_lan_host(host)
 
     def _headers(self):
+        headers = {}
+        extra = self.config.get("extra_headers")
+        if isinstance(extra, dict):
+            for k, v in extra.items():
+                if isinstance(k, str) and isinstance(v, str) and k.strip():
+                    headers[k.strip()] = v.strip()
         key = resolve_key(self.config)
         if not key:
             if self._local():
-                return {}
+                return headers
             raise PreSubmitError("凭据未就绪：请在模型库配置 API Key 或凭据引用")
-        return {"Authorization": "Bearer " + key}
+        headers["Authorization"] = "Bearer " + key
+        return headers
+
+    def _cost_meta(self):
+        if self._local():
+            return {"cost_status": "confirmed", "actual_cost_cents": 0}
+        return {"cost_status": "unknown"}
 
     def test_connection(self):
         headers = self._headers()
@@ -100,6 +112,7 @@ class CloudMediaProvider(Provider):
     def submit(self, job, request_id):
         kind = job.get("kind")
         headers = self._headers()
+        cost = self._cost_meta()
         base_params = dict(self.config.get("request_params") or {})
         if kind == "image":
             endpoint = self._submit_endpoint("image")
@@ -114,15 +127,20 @@ class CloudMediaProvider(Provider):
             if ratio and "aspect_ratio" not in payload and "ratio" not in payload:
                 payload["ratio"] = ratio
             _, data = http_json(endpoint, payload, headers)
-            item = (data.get("data") or [{}])[0]
+            item = (data.get("data") or [{}])[0] if isinstance(data.get("data"), list) else {}
             if item.get("b64_json"):
                 raw = base64.b64decode(item["b64_json"])
                 ext, mime = detect_media_format(raw, "", ".png", "image/png")
-                return {"status": "completed", "content": raw, "ext": ext, "mime": mime}
-            if item.get("url"):
-                raw, ext, mime = self._download(item["url"], ".png", "image/png", timeout=60)
-                return {"status": "completed", "content": raw, "ext": ext, "mime": mime}
-            raise ProviderError("图像响应缺少可用结果")
+                return {"status": "completed", "content": raw, "ext": ext, "mime": mime, **cost}
+            direct_url = item.get("url") or get_path(data, self.config.get("result_url_path", "url"))
+            if direct_url and isinstance(direct_url, str) and direct_url.startswith(("http://", "https://")):
+                raw, ext, mime = self._download(direct_url, ".png", "image/png", timeout=60)
+                return {"status": "completed", "content": raw, "ext": ext, "mime": mime, **cost}
+            if str(self.config.get("poll_endpoint") or "").strip():
+                task_id = get_path(data, self.config.get("task_id_path", "id"))
+                if task_id:
+                    return {"status": "running", "task_id": str(task_id)}
+            raise ProviderError("图像响应缺少可用结果或异步任务 ID")
         if kind == "audio":
             endpoint = self._submit_endpoint("audio")
             if not endpoint:
@@ -137,7 +155,7 @@ class CloudMediaProvider(Provider):
                 with urllib.request.urlopen(request, timeout=120) as response:
                     raw = response.read()
                     ext, mime = detect_media_format(raw, response.headers.get("Content-Type", ""), ".mp3", "audio/mpeg")
-                    return {"status": "completed", "content": raw, "ext": ext, "mime": mime}
+                    return {"status": "completed", "content": raw, "ext": ext, "mime": mime, **cost}
             except urllib.error.HTTPError as error:
                 raise ProviderError("语音接口 HTTP " + str(error.code)) from error
             except (urllib.error.URLError, TimeoutError, OSError) as error:
@@ -171,15 +189,31 @@ class CloudMediaProvider(Provider):
         poll_tpl = str(self.config.get("poll_endpoint") or "").strip()
         if not poll_tpl:
             return {"status": "failed", "error": "缺少轮询地址 poll_endpoint"}
-        _, data = http_json(poll_tpl.format(task_id=task_id), headers=self._headers(), timeout=30)
+        safe_id = urllib.parse.quote(str(task_id), safe="")
+        try:
+            poll_url = poll_tpl.format(task_id=safe_id)
+        except (KeyError, ValueError, IndexError):
+            return {"status": "failed", "error": "轮询地址模板格式不正确，应包含 {task_id}"}
+        _, data = http_json(poll_url, headers=self._headers(), timeout=30)
         state = str(get_path(data, self.config.get("status_path", "status"), "")).lower()
         if state in ("succeeded", "success", "completed", "done"):
             url = get_path(data, self.config.get("result_url_path", "url"))
             if not url:
                 return {"status": "failed", "error": "完成响应缺少结果 URL"}
-            raw, ext, mime = self._download(url, ".mp4", "video/mp4", timeout=120)
-            return {"status": "completed", "content": raw, "ext": ext, "mime": mime}
+            kind = (job or {}).get("kind", "video")
+            default_ext, default_mime = {
+                "image": (".png", "image/png"),
+                "audio": (".mp3", "audio/mpeg"),
+            }.get(kind, (".mp4", "video/mp4"))
+            raw, ext, mime = self._download(url, default_ext, default_mime, timeout=120)
+            return {"status": "completed", "content": raw, "ext": ext, "mime": mime, **self._cost_meta()}
         if state in ("failed", "error", "cancelled"):
+            err_msg = None
+            for err_path in (self.config.get("error_path") or "message", "message", "error.message", "output.message", "data.message"):
+                val = get_path(data, err_path)
+                if val:
+                    err_msg = val
+                    break
             return {"status": "failed" if state != "cancelled" else "cancelled",
-                    "error": redact_secret_text(get_path(data, "message", state))}
+                    "error": redact_secret_text(err_msg or state)}
         return {"status": "running"}
