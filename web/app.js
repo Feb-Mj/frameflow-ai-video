@@ -1,0 +1,1348 @@
+"use strict";
+const $ = (s) => document.querySelector(s);
+const esc = (value) =>
+  String(value ?? "").replace(
+    /[&<>"']/g,
+    (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        c
+      ],
+  );
+const paths = {
+  grid: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+  film: "M4 3h16v18H4z M4 8h16 M4 16h16 M8 3v18 M16 3v18",
+  flow: "M6 3h12v5H6z M6 16h12v5H6z M12 8v8 M8 12h8",
+  image: "M3 3h18v18H3z M3 16l5-5 5 5 3-3 5 5 M15 7h.01",
+  layers: "m12 3 10 5-10 5L2 8z M2 12l10 5 10-5 M2 16l10 5 10-5",
+  cpu: "M6 6h12v12H6z M9 9h6v6H9z M9 2v4 M15 2v4 M9 18v4 M15 18v4 M2 9h4 M2 15h4 M18 9h4 M18 15h4",
+  list: "M8 5h13 M8 12h13 M8 19h13 M3 5h.01 M3 12h.01 M3 19h.01",
+  check: "m5 12 4 4L19 6",
+  plus: "M12 5v14 M5 12h14",
+  arrow: "M5 12h14 m-5-5 5 5-5 5",
+  folder: "M3 7V4h6l3 3h9v13H3z",
+  download: "M12 3v12 m-5-5 5 5 5-5 M4 16v5h16v-5",
+  upload: "M12 16V4 m-5 5 5-5 5 5 M4 17v4h16v-4",
+  clock: "M12 8v5l3 2 M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0",
+  info: "M12 11v6 M12 7h.01 M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0",
+  play: "m9 5 11 7-11 7z",
+  coffee:
+    "M5 7h12v8a5 5 0 0 1-5 5H10a5 5 0 0 1-5-5z M17 8h2a3 3 0 0 1 0 6h-2 M8 2v2 M12 2v2",
+  edit: "m15 4 5 5-11 11H4v-5z M13 6l5 5",
+  save: "M4 3h13l4 4v14H3V3z M7 3v6h9V3 M7 21v-8h10v8",
+  mic: "M9 4a3 3 0 0 1 6 0v8a3 3 0 0 1-6 0z M5 10v2a7 7 0 0 0 14 0v-2 M12 19v3 M8 22h8",
+  book: "M3 3h7a3 3 0 0 1 3 3v15a4 4 0 0 0-4-2H3z M13 6a3 3 0 0 1 3-3h5v16h-4a4 4 0 0 0-4 2",
+  shield: "m12 2 9 4v6c0 5-9 10-9 10S3 17 3 12V6z m-5 10 3 3 5-6",
+  money: "M3 5h18v14H3z M12 8v8 M9 10h6 M9 14h6",
+};
+function icon(name) {
+  return `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[name] || paths.grid}"/></svg>`;
+}
+const stageKeys = [
+  "brief",
+  "script",
+  "storyboard",
+  "assets",
+  "assembly",
+  "review",
+];
+const stageLabels = [
+  "任务书",
+  "脚本定稿",
+  "分镜确认",
+  "素材采用",
+  "剪辑交接",
+  "成片审核",
+];
+const navs = [
+  ["overview", "grid", "制作总览"],
+  ["workflow", "flow", "脚本与流程"],
+  ["shots", "film", "分镜工作台"],
+  ["candidates", "image", "候选素材"],
+  ["models", "cpu", "模型岗位"],
+  ["tasks", "list", "任务中心"],
+  ["review", "shield", "剪辑与审核"],
+  ["projects", "folder", "全部项目"],
+  ["help", "book", "使用与接手"],
+];
+let projects = [],
+  p = null,
+  view = "overview",
+  selectedShot = null,
+  flowTab = "brief",
+  dirty = false,
+  busy = false,
+  toastTimer,
+  savingForm = null,
+  reqSeq = 0,
+  showArchivedProjects = false,
+  showArchivedCandidates = false,
+  compareIds = [],
+  jobPollTimer = null,
+  lastJobSignature = "";
+function toast(msg, error = false) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.className = "show" + (error ? " error" : "");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (el.className = ""), 5000);
+}
+async function api(url, body) {
+  const res = await fetch(
+    url,
+    body
+      ? {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }
+      : {},
+  );
+  const data = await res.json();
+  if (!res.ok) throw Error(data.error || "请求失败");
+  return data;
+}
+async function refreshList(includeArchived = showArchivedProjects) {
+  projects = await api("/api/projects" + (includeArchived ? "?archived=1" : ""));
+}
+async function openProject(id) {
+  if (busy) {
+    toast("正在保存或导入素材，请稍候再切换项目", true);
+    return;
+  }
+  if (!canLeave()) return;
+  const token = ++reqSeq;
+  try {
+    const data = await api("/api/projects/" + id);
+    if (token !== reqSeq || data.id !== id) return;
+    p = data;
+    selectedShot = p.shots[0]?.id || null;
+    localStorage.setItem("frameflow.project", id);
+    dirty = false;
+    view = "overview";
+    render();
+  } catch (e) {
+    if (token === reqSeq) toast(e.message, true);
+  }
+}
+function canLeave() {
+  return (
+    !dirty ||
+    window.confirm("当前表单尚未保存，离开将丢弃未保存的编辑。是否继续？")
+  );
+}
+function go(v) {
+  if (!canLeave()) return;
+  dirty = false;
+  view = v;
+  if (v !== "review") stopAnimatic();
+  render();
+  window.scrollTo(0, 0);
+}
+function currentShot() {
+  return p.shots.find((s) => s.id === selectedShot) || p.shots[0];
+}
+function activeShots() {
+  return p.shots.filter((s) => !s.archived);
+}
+function slotAsset(shot, slot = "keyframe") {
+  const id = shot.slots?.[slot];
+  return shot.candidates.find((a) => a.id === id);
+}
+function assetFor(shot) {
+  if (!shot) return null;
+  return slotAsset(shot, "clip") || slotAsset(shot, "keyframe") ||
+    shot.candidates.find((a) => a.id === shot.selected);
+}
+function media(a, controls = false) {
+  if (a.mime.startsWith("image/"))
+    return `<img src="/media/${esc(a.file)}" alt="${esc(a.name)}" loading="lazy">`;
+  if (a.mime.startsWith("video/"))
+    return `<video src="/media/${esc(a.file)}" ${controls ? "controls" : "muted"} preload="metadata" playsinline></video>`;
+  return `<audio src="/media/${esc(a.file)}" controls preload="metadata"></audio>`;
+}
+function empty(title, body, button = "") {
+  return `<div class="empty">${icon("layers")}<strong>${title}</strong>${body}${button}</div>`;
+}
+function button(label, action, cls = "", attrs = "") {
+  return `<button class="${cls}" data-action="${action}" ${attrs}>${label}</button>`;
+}
+function head(title, subtitle, actions = "", eyebrow = "PRODUCTION WORKSPACE") {
+  return `<div class="page-head"><div><div class="eyebrow">${eyebrow}</div><h1>${title}</h1><p class="subtitle">${subtitle}</p></div><div class="actions">${actions}</div></div>`;
+}
+function notice(text) {
+  return `<div class="hint-box">${icon("info")}<span>${text}</span></div>`;
+}
+function approvedCount() {
+  return stageKeys.filter((k) => p.approvals[k]).length;
+}
+function money(n) {
+  return Number(n).toFixed(2);
+}
+const jobCents = (j) =>
+  Number.isInteger(j.estimated_cost_cents)
+    ? j.estimated_cost_cents
+    : Math.round(Number(j.estimated_cost || 0) * 100);
+function persistNav() {
+  try {
+    localStorage.setItem(
+      "frameflow.nav",
+      JSON.stringify({ project: p.id, view, shot: selectedShot, tab: flowTab }),
+    );
+  } catch (e) {}
+}
+function frame(s, i = 0) {
+  const a = assetFor(s);
+  return `<div class="frame v${i % 3}">${a ? media(a) : `<span class="scene-icon">${icon("coffee")}</span>`}<span class="tag">${a ? "已采用素材" : "分镜占位 · 无素材"}</span><span class="duration">${s.duration}s</span></div>`;
+}
+function render() {
+  if (!p) return;
+  const waiting = p.jobs.filter((j) => ["waiting_external", "queued", "submitting", "running", "unknown_submit"].includes(j.status)).length;
+  const label = navs.find((n) => n[0] === view)?.[2] || "";
+  $("#app").innerHTML =
+    `<div class="shell"><aside class="sidebar"><a href="#" class="brand" data-action="nav" data-view="overview"><span class="brandmark">${icon("flow")}</span><span>FrameFlow<small>LOCAL VIDEO STUDIO</small></span></a><div class="side-label">Workspace / 工作空间</div><nav class="nav">${navs.map(([id, ic, title]) => `<button data-action="nav" data-view="${id}" class="${view === id ? "active" : ""}">${icon(ic)}${title}${id === "tasks" && waiting ? `<span class="count" data-job-count>${waiting}</span>` : ""}</button>`).join("")}</nav><div class="side-label">Current project</div><div class="side-project"><strong>${esc(p.name)}</strong><span>${p.brief.ratio} &nbsp; / &nbsp; ${p.brief.duration}s &nbsp; / &nbsp; ${activeShots().length} 个镜头</span></div><div class="side-bottom"><span class="localdot"></span>本地服务已连接<br>项目与素材保存在你的电脑<div class="version"><span>独立运行 · v0.2.0</span><span>LOCAL</span></div></div></aside><main class="main"><header class="topbar"><div class="breadcrumb"><span>工作空间</span><span>/</span><strong>${esc(p.name)}</strong><span>/</span><span>${label}</span></div><div class="top-actions"><span class="save">${dirty ? "有未保存的修改" : "已保存至本机"} · ${p.updated_at.slice(11, 16)}</span>${button(icon("plus") + "新建项目", "new-project", "small ghost")}<span class="avatar">本机</span></div></header><div class="page" id="page">${pageContent()}<div class="footer-note"><span>FrameFlow · 本地优先，逐个镜头完成你的故事</span><span>${p.roles.some((r) => r.mode === "api") ? "API 队列 / 外部手动双模" : "外部手动执行 / API 岗位可配置"}</span></div></div></main></div>`;
+  persistNav();
+}
+async function refreshJobsView() {
+  if (!p || busy || dirty || document.hidden || $("#modal")?.open) return;
+  const active = document.activeElement;
+  if (active && (active.matches("input,textarea,select") || active.isContentEditable)) return;
+  if (!p.jobs.some((job) => ["queued", "submitting", "running"].includes(job.status))) return;
+  const pid = p.id;
+  try {
+    const data = await api(`/api/projects/${pid}`);
+    if (p.id !== pid || busy || dirty || $("#modal")?.open) return;
+    const signature = JSON.stringify(data.jobs.map((job) => [job.id, job.status, job.asset_id, job.cost_status, job.actual_cost_cents, job.error]));
+    if (signature === lastJobSignature) return;
+    lastJobSignature = signature;
+    p = data;
+    const waiting = p.jobs.filter((job) => ["waiting_external", "queued", "submitting", "running", "unknown_submit"].includes(job.status)).length;
+    const count = $("[data-job-count]");
+    if (count) count.textContent = waiting;
+    for (const job of p.jobs) {
+      const row = document.querySelector(`[data-job-row="${job.id}"]`);
+      if (row) row.outerHTML = taskRow(job);
+    }
+    const total = $("[data-job-total]");
+    if (total) total.textContent = `${p.jobs.length} 个候选任务`;
+    for (const key of ["confirmed", "unknown", "estimated"]) {
+      const value = document.querySelector(`[data-cost-value="${key}"]`);
+      if (value) value.textContent = `¥${money((p.cost_summary?.[key] || 0) / 100)}`;
+    }
+  } catch (error) {
+    // Polling failures must not interrupt an editing session.
+  }
+}
+function pageContent() {
+  return {
+    overview,
+    workflow,
+    shots,
+    candidates,
+    models,
+    tasks,
+    review,
+    projects: projectsPage,
+    help,
+  }[view]();
+}
+function overview() {
+  const adopted = activeShots().filter((s) => s.selected).length,
+    candidates = activeShots().reduce((a, s) => a + s.candidates.length, 0),
+    estimate =
+      p.jobs
+        .filter((j) => j.status !== "cancelled")
+        .reduce((a, j) => a + jobCents(j), 0) / 100,
+    next = stageKeys.find((k) => !p.approvals[k]);
+  return `${head("制作总览", "从一个想法，到每一个被认真选择的镜头。", button(icon("download") + "导出项目包", "export", "ghost") + button("继续制作 " + icon("arrow"), "continue", "primary"))}<div class="stats">${[
+    ["项目进度", approvedCount(), "/ 6", "人工确认的流程节点", "flow"],
+    [
+      "镜头采用",
+      adopted,
+      "/ " + activeShots().length,
+      "每个镜头保留独立采用关系",
+      "film",
+    ],
+    ["候选素材", candidates, "份", "已导入本机的真实素材", "layers"],
+    [
+      "预算预估",
+      "¥" + money(estimate),
+      "",
+      "上限 ¥" + money(p.brief.budget) + " · 非实际账单",
+      "money",
+    ],
+  ]
+    .map(
+      ([l, v, u, h, ic]) =>
+        `<div class="stat"><div class="label">${l}${icon(ic)}</div><div class="value">${v}<small>${u}</small></div><div class="hint">${h}</div></div>`,
+    )
+    .join(
+      "",
+    )}</div><div class="dashboard-grid"><section><div class="panel"><div class="hero"><span class="pill warm">${p.demo ? "示例项目 · 可直接编辑" : "当前制作项目"}</span><span class="hero-number">PROJECT / 01</span><h2>${esc(p.name)}</h2><p>${esc(p.brief.topic || "先填写任务书，确定这条视频要讲的故事。")}</p><div class="hero-meta"><span>${p.brief.ratio} 画幅</span><span>·</span><span>${p.brief.duration} 秒目标时长</span><span>·</span><span>${esc(p.brief.style || "风格待定")}</span></div><div class="actions">${button((next ? "继续 · " + stageLabels[stageKeys.indexOf(next)] : "查看审核结果") + icon("arrow"), "continue", "primary small")}${button("编辑任务书", "edit-brief", "small ghost")}</div></div><div class="panel-head"><h2>制作流程</h2><small>${approvedCount()} / 6 已确认</small></div><div class="pipeline">${stageKeys.map((k, i) => `<button class="stage-button ${p.approvals[k] ? "done" : k === next ? "current" : ""}" data-action="stage" data-stage="${k}"><span class="stage-dot">${p.approvals[k] ? icon("check") : "0" + (i + 1)}</span><span>${stageLabels[i]}</span><small>${p.approvals[k] ? "已确认" : k === next ? "进行中" : "待开始"}</small></button>`).join("")}</div></div><div class="section-row"><h2 class="section-title">${icon("film")}分镜速览 <span class="pill">${activeShots().length} SHOTS</span></h2>${button("全部分镜 " + icon("arrow"), "nav", "small ghost", 'data-view="shots"')}</div>${
+    activeShots().length
+      ? `<div class="shot-preview-row">${activeShots()
+          .slice(0, 3)
+          .map(
+            (s, i) =>
+              `<article class="shot-mini" data-action="open-shot" data-id="${s.id}" tabindex="0">${frame(s, i)}<div class="shot-info"><h3>${String(i + 1).padStart(2, "0")} &nbsp; ${esc(s.title)}</h3><p><span>${s.candidates.length} 个候选</span><span>${s.selected ? "已采用" : "待生成"}</span></p></div></article>`,
+          )
+          .join("")}</div>`
+      : empty(
+          "还没有镜头",
+          "先写脚本，再建立分镜。",
+          button("前往脚本", "nav", "small", 'data-view="workflow"'),
+        )
+  }<div class="section-row"><h2 class="section-title">${icon("list")}下一步行动</h2></div>${notice(next ? `当前停在「${stageLabels[stageKeys.indexOf(next)]}」。${next === "brief" ? "确认主题、受众、画幅与预算后，点击“确认任务书”开始推进。" : "进入对应页面完成编辑并人工确认，流程才会推进。"}` : "全部流程已人工确认。可导出项目包，发布前再次核对当前成片版本。")}</section><aside class="dashboard-aside"><div class="panel"><div class="panel-head"><h2>模型岗位</h2>${button(icon("edit"), "nav", "small ghost", 'data-view="models" aria-label="配置模型岗位"')}</div><div class="panel-pad">${p.roles
+    .filter((r) => ["writer", "image", "video", "voice"].includes(r.id))
+    .map(
+      (r) =>
+        `<div class="model-mini"><span class="model-icon">${icon({ text: "edit", image: "image", video: "play", audio: "mic" }[r.kind])}</span><div><strong>${esc(r.name)}</strong><small>${esc(r.model || "待指定模型")}</small></div><span class="statusdot">外部执行</span></div>`,
+    )
+    .join(
+      "",
+    )}</div></div><div class="panel"><div class="panel-head"><h2>最近活动</h2><small>本机记录</small></div><div class="activity">${
+    p.events
+      .slice(0, 5)
+      .map(
+        (e) =>
+          `<div class="activity-item"><p>${esc(e.message)}</p><time>${esc(e.time)}</time></div>`,
+      )
+      .join("") || '<p class="muted">暂无活动</p>'
+  }</div></div><div class="panel panel-pad"><div class="eyebrow">YOUR LOCAL STUDIO</div><h2 class="section-title">先把流程跑通</h2><p class="row-note">本版支持外部手动回填、API 自动队列、浏览器连播与本地 FFmpeg 渲染；未配置密钥的岗位仍可手动执行。</p>${button("使用与接手说明 " + icon("arrow"), "nav", "small ghost", 'data-view="help"')}</div></aside></div>`;
+}
+function workflow() {
+  const b = p.brief;
+  return `${head("脚本与流程", "先把内容讲清楚，再把任务交给不同模型。", button(icon("download") + "导出任务包", "tasks-export", "ghost"))}<div class="tabbar">${[
+    ["brief", "01 任务书"],
+    ["script", "02 脚本定稿"],
+    ["status", "流程确认"],
+  ]
+    .map(([id, t]) =>
+      button(t, "flow-tab", flowTab === id ? "active" : "", `data-tab="${id}"`),
+    )
+    .join(
+      "",
+    )}</div>${flowTab === "brief" ? `<div class="two-col"><form class="panel panel-pad" data-form="brief"><div class="form-grid">${field("项目名称", "name", p.name, "text", true)}${field("视频主题", "topic", b.topic, "textarea", true)}${field("目标受众", "audience", b.audience)}${field("视觉风格", "style", b.style)}${field("固定视觉锚点 / 角色画风前缀", "style_anchor", b.style_anchor || "", "textarea", true)}<div class="field"><label for="ratio">画幅</label><select name="ratio" id="ratio">${["9:16", "16:9", "1:1"].map((v) => `<option ${v === b.ratio ? "selected" : ""}>${v}</option>`).join("")}</select></div>${field("目标时长（秒）", "duration", b.duration, "number")}${field("生成预算上限（¥，人工预估）", "budget", b.budget, "number", true)}</div><div class="form-actions"><button class="primary" type="submit">${icon("save")}保存任务书</button>${button("确认任务书", "approve", "ghost", 'data-stage="brief"')}</div></form><aside class="panel panel-pad"><h2 class="section-title">让每个岗位拿到同一份任务书</h2><ol class="note-list"><li>主题决定叙事和分镜方向。</li><li>风格用于约束角色、色彩和参考素材。</li><li>预算是手动预估成本的提交上限；本版不会发生 API 扣费。</li><li>更新任务书会重置后续人工确认，历史素材保留。</li></ol><div class="subsection">项目参考图（最多 4 张）</div><div class="badge-line">${(p.reference_assets || []).map((a) => `<span class="pill">${esc(a.name)}</span>`).join("") || '<span class="muted">未上传</span>'}</div><div class="form-actions">${button(icon("upload") + "上传参考图", "upload-reference", "small ghost")}</div><p class="row-note">参考图会随图片/视频任务冻结记录 ID 与 SHA256，不覆盖历史任务。</p></aside></div>` : flowTab === "script" ? `<div class="two-col"><form class="panel panel-pad" data-form="script"><div class="field"><label for="script">脚本 / 旁白正文</label><textarea class="script-area" id="script" name="script" placeholder="在外部模型完成脚本后粘贴到这里。每行可作为一个镜头的旁白。">${esc(p.script)}</textarea><span class="help">按行建立分镜只执行文本拆分，不是 AI 生成；画面描述需要手动补充。</span></div><div class="form-actions"><button class="primary" type="submit">${icon("save")}保存脚本</button>${button("确认脚本", "approve", "ghost", 'data-stage="script"')}${button("按行建立分镜", "split-script", "ghost", p.shots.length ? "disabled" : "")}${button("按行同步旁白到现有镜头", "sync-script", "ghost", p.shots.length ? "" : "disabled")}</div></form><div class="panel panel-pad"><div class="eyebrow">WRITER → STORYBOARD</div><h2 class="section-title">脚本交接标准</h2><p class="row-note">当前策划模型：${esc(p.roles.find((r) => r.id === "writer").model || "尚未指定")}。本版请自行在模型官网或你的工具中执行。</p><div class="schema-card">给编剧的输入：<br>主题、受众、时长、风格<br><br>要求输出：<br><strong>开场 → 叙事推进 → 收尾</strong><br>旁白按镜头分行，不添加无法实现的动作。</div><p class="row-note">确认脚本前，请先确认任务书。已存在分镜时不能再次批量拆分，避免覆盖素材关系。</p></div></div>` : `<div class="panel"><div class="panel-head"><h2>人工确认节点</h2><small>修改上游会重置下游确认</small></div><div class="table-wrap"><table><thead><tr><th>节点</th><th>验收要求</th><th>状态</th><th>操作</th></tr></thead><tbody>${stageKeys.map((k, i) => `<tr><td>0${i + 1} · ${stageLabels[i]}</td><td>${["主题、画幅、预算已保存", "脚本已保存并经人工确认", "每个镜头都有画面描述", "每个镜头均采用画面素材", "已导入外部剪辑成片", "四项检查全部完成"][i]}</td><td><span class="pill ${p.approvals[k] ? "good" : ""}">${p.approvals[k] ? "已确认" : "待确认"}</span></td><td>${button("进入节点", "stage", "small ghost", `data-stage="${k}"`)} ${button("确认", "approve", "small", `data-stage="${k}" ${p.approvals[k] ? "disabled" : ""}`)}</td></tr>`).join("")}</tbody></table></div></div>`}`;
+}
+function field(label, name, value, type = "text", wide = false) {
+  return `<div class="field ${wide ? "wide" : ""}"><label for="${name}">${label}</label>${type === "textarea" ? `<textarea id="${name}" name="${name}">${esc(value)}</textarea>` : `<input id="${name}" name="${name}" type="${type}" value="${esc(value)}" ${type === "number" ? 'min="0" step="any"' : ""}>`}</div>`;
+}
+function shots() {
+  const s = currentShot();
+  return `${head("分镜工作台", "以镜头为单位管理画面、旁白、运镜与生成提示词。", button(icon("plus") + "新增镜头", "add-shot", "primary"))}${p.shots.length ? `<div class="shot-layout"><div class="shot-list">${p.shots.map((x, i) => `<button class="${x.id === s.id ? "active" : ""} ${x.archived ? "archived-shot" : ""}" data-action="choose-shot" data-id="${x.id}"><span>${String(i + 1).padStart(2, "0")}</span><div><strong>${esc(x.title)}</strong><small>${x.duration}s · ${x.candidates.length} 候选 · ${x.selected ? "已采用" : "待素材"}</small></div></button>`).join("")}${button(icon("plus") + "新增镜头", "add-shot", "ghost")}</div><section><form class="panel panel-pad" data-form="shot" data-id="${s.id}"><div class="shot-editor-head"><h2>${esc(s.title)}</h2><div class="actions">${button("上移", "move-shot", "small ghost", `data-id="${s.id}" data-direction="up" ${p.shots[0].id === s.id ? "disabled" : ""}`)}${button("下移", "move-shot", "small ghost", `data-id="${s.id}" data-direction="down" ${p.shots.at(-1).id === s.id ? "disabled" : ""}`)}${button("后插", "insert-shot", "small ghost", `data-id="${s.id}"`)}${button("复制", "duplicate-shot", "small ghost", `data-id="${s.id}"`)}${s.archived ? button("恢复", "restore-shot", "small ghost", `data-id="${s.id}"`) : button("归档", "archive-shot", "small ghost", `data-id="${s.id}"`)}</div></div><div class="form-grid">${field("镜头名称", "title", s.title)}${field("时长（秒）", "duration", s.duration, "number")}${field("画面描述", "visual", s.visual, "textarea", true)}${field("旁白 / 台词", "narration", s.narration, "textarea", true)}${field("运镜方式", "camera", s.camera)}${field("制作备注", "notes", s.notes)}${field("生成提示词（任务建立时冻结）", "prompt", s.prompt, "textarea", true)}</div><div class="form-actions"><button class="primary" type="submit">${icon("save")}保存镜头</button>${button("由画面+风格+运镜重建提示词", "build-prompt", "ghost", `data-id="${s.id}"`)}${button("查看候选", "shot-candidates", "ghost", `data-id="${s.id}"`)}${button("建立批次", "batch", "ghost", `data-id="${s.id}"`)}</div></form>${s.prompt_stale ? notice("画面描述已变化，但生成提示词仍来自旧描述。请重建提示词或确认继续使用。") : ""}${notice("修改镜头不会覆盖旧任务和旧素材，但会重置分镜及后续确认。请人工核对已有采用素材，必要时建立新批次。")}<div class="panel panel-pad"><h2 class="section-title">当前采用画面</h2>${assetFor(s) ? `<div class="final-preview">${media(assetFor(s), true)}</div>` : `<div class="upload-zone">还没有采用素材。导入候选后，在候选素材页面选择一份图片或视频。</div>`}</div></section></div>` : empty("从第一个镜头开始", "可以按脚本行数建立分镜，或手动新增。", button("新增镜头", "add-shot", "primary"))}`;
+}
+function candidates() {
+  const s = currentShot();
+  return `${head("候选素材", "多种子并排查看、评分和采用，让选择有据可查。", (p.shots.length ? button(icon("upload") + "导入候选", "upload", "ghost", `data-id="${s.id}"`) + button(icon("plus") + "建立生成批次", "batch", "primary", `data-id="${s.id}"`) : "") + button(icon("upload") + "上传 BGM", "upload-bgm", "ghost") + button("清除 BGM", "clear-bgm", "ghost", p.bgm_asset ? "" : "disabled"))}${notice("图片进关键帧槽、视频进视频槽、音频进配音槽；点击素材打开全屏灯箱，可勾选两份做 A/B 同屏对比。支持多选与拖拽导入，未保存评价不会丢失。")}${p.bgm_asset ? `<div class="hint-box">${icon("mic")}<span>当前 BGM：${esc(p.bgm_asset.name)} · ${(p.bgm_asset.bytes / 1024 / 1024).toFixed(2)} MB</span></div>` : ""}${
+    p.shots.length
+      ? `<div class="filter-row"><label class="field-label" for="candidate-shot">当前镜头</label><select id="candidate-shot" data-action="shot-filter">${p.shots.map((x, i) => `<option value="${x.id}" ${x.id === s.id ? "selected" : ""}>${String(i + 1).padStart(2, "0")} · ${esc(x.title)}（${x.candidates.length} 个候选）</option>`).join("")}</select><span class="pill">${s.selected ? "已选择采用版本" : "等待采用素材"}</span>${button(`${showArchivedCandidates ? "隐藏" : "显示"}已归档候选（${s.candidates.filter((a) => a.archived).length}）`, "toggle-archived-candidates", "small ghost")}${compareIds.length === 2 ? button("A/B 对比", "compare-open", "small primary") : ""}</div><div class="dropzone" data-dropzone="candidate" data-sid="${s.id}">${icon("upload")}<strong>拖拽文件到这里</strong><span>支持一次多选图片、视频或配音；每次最多100MB</span></div>${
+          (showArchivedCandidates ? s.candidates : s.candidates.filter((a) => !a.archived)).length
+            ? `<div class="candidate-grid">${(showArchivedCandidates ? s.candidates : s.candidates.filter((a) => !a.archived))
+                .map((a) => {
+                  const job = p.jobs.find((j) => j.id === a.job_id);
+                  const slot = a.mime.startsWith("image/") ? "keyframe" : a.mime.startsWith("video/") ? "clip" : "voice";
+                  const active = s.slots?.[slot] === a.id;
+                  const slotLabel = { keyframe: "关键帧", clip: "视频", voice: "配音" }[slot];
+                  return `<article class="candidate ${active ? "selected" : ""} ${a.archived ? "archived" : ""}"><div class="frame candidate-frame" data-action="lightbox" data-id="${a.id}" tabindex="0" role="button" aria-label="全屏查看 ${esc(a.name)}">${media(a, true)}<span class="tag">${active ? "当前" + slotLabel : a.archived ? "已归档" : "候选素材"}</span>${a.stale ? '<span class="tag stale">分镜已改·待核对</span>' : ""}</div><form class="candidate-body" data-form="candidate" data-id="${a.id}" data-shot="${s.id}"><h3 title="${esc(a.name)}">${esc(a.name)}</h3><p>${esc(job?.model || "手动导入")} · ${job?.seed != null ? "seed " + job.seed : "独立采样 / 无种子记录"}<br>${(a.bytes / 1024 / 1024).toFixed(2)} MB · ${(a.sha256 || "").slice(0, 10)}… ${a.duration_sec ? "· " + a.duration_sec + "s" : ""}</p><label class="field-label" for="rating-${a.id}">人工评分</label><select name="rating" id="rating-${a.id}">${[0, 1, 2, 3, 4, 5].map((n) => `<option value="${n}" ${a.rating === n ? "selected" : ""}>${n === 0 ? "尚未评分" : n + " / 5 分"}</option>`).join("")}</select><textarea name="notes" aria-label="候选评价" placeholder="动作、角色、构图、淘汰原因…">${esc(a.notes)}</textarea><div class="actions"><button class="small" type="submit">保存评价</button>${button(active ? "取消" + slotLabel : "设为" + slotLabel, active ? "clear-slot" : "select", "small " + (active ? "ghost" : "primary"), `data-shot="${s.id}" data-id="${a.id}" data-slot="${slot}"`)}${button(compareIds.includes(a.id) ? "移出A/B" : "加入A/B", "compare-toggle", "small ghost", `data-id="${a.id}"`)}${a.archived ? button("恢复", "restore-candidate", "small ghost", `data-id="${a.id}"`) : button("归档", "archive-candidate", "small ghost", `data-id="${a.id}"`)}</div></form></article>`;
+                })
+                .join("")}</div>`
+            : empty(
+                "等待这个镜头的第一份候选",
+                "先导出任务给外部模型执行，再把图片、视频或配音导入回来。",
+                button(
+                  icon("upload") + "导入候选",
+                  "upload",
+                  "primary",
+                  `data-id="${s.id}"`,
+                ),
+              )
+        }`
+      : empty(
+          "先建立分镜",
+          "候选素材必须关联具体镜头。",
+          button("前往分镜", "nav", "primary", 'data-view="shots"'),
+        )
+  }`;
+}
+function models() {
+  return `${head("模型岗位", "按能力安排模型位置；任务创建后保留当时的模型与参数。", button("保存为全局默认岗位", "save-default-roles", "small ghost"))}${notice("默认使用外部手动执行。只有把岗位切到 API 自动执行、配置 config.local.json 并用 --set-key 写入系统钥匙串后，任务才会进入后台队列；前端不接收、不保存任何密钥。")}<div class="role-grid">${p.roles.map((r) => `<form class="role-card" data-form="role" data-id="${r.id}"><header><h2>${esc(r.name)}</h2><span class="pill">${r.kind.toUpperCase()}</span></header>${field("供应商 / 执行工具", "provider-" + r.id, r.provider)}${field("实际模型名称或模型 ID", "model-" + r.id, r.model)}${field("岗位职责 / 输入输出约定", "notes-" + r.id, r.notes, "textarea")}<div class="field"><label for="mode-${r.id}">执行模式</label><select name="mode-${r.id}" id="mode-${r.id}"><option value="manual" ${r.mode !== "api" ? "selected" : ""}>外部手动执行</option><option value="api" ${r.mode === "api" ? "selected" : ""}>API 自动执行（需 config.local.json）</option></select></div><label class="check"><input type="checkbox" name="seed" ${r.seed ? "checked" : ""}>该模型支持请求种子（需自行核实）</label><div class="badge-line"><span class="pill">${r.mode === "api" ? "API 队列" : "外部手动执行"}</span>${r.mode === "api" ? `<span class="pill blue">${esc(r.provider || "未配置供应商")}</span>` : ""}</div><div class="form-actions"><button type="submit" class="small">${icon("save")}保存岗位</button>${r.mode === "api" ? button("测试连接", "test-provider", "small ghost", `data-id="${r.id}"`) : ""}</div></form>`).join("")}</div>`;
+}
+const statusNames = {
+  waiting_external: "待外部执行",
+  queued: "排队中",
+  submitting: "提交中",
+  running: "运行中",
+  unknown_submit: "提交未知·需核实",
+  completed: "已完成",
+  failed: "失败",
+  cancelled: "已取消",
+};
+const kindNames = {
+  image: "图片",
+  video: "视频",
+  audio: "配音",
+  text: "文本",
+  review: "预检",
+};
+function jobActions(j) {
+  const inspect = button("查看参数", "job-detail", "small ghost", `data-id="${j.id}"`) +
+    button("复制提示词", "copy-prompt", "small ghost", `data-id="${j.id}"`);
+  if (j.asset_id)
+    return button("查看素材", "shot-candidates", "small ghost", `data-id="${j.shot_id}"`) + inspect;
+  if (j.status === "cancelled")
+    return button("恢复待执行", "job-status", "small", `data-id="${j.id}" data-status="waiting_external"`) + inspect;
+  const canReset = j.execution !== "api" || j.status === "failed";
+  const fail = canReset ? button(j.status === "failed" ? "重置待执行" : "标记失败", "job-status", "small ghost",
+    `data-id="${j.id}" data-status="${j.status === "failed" ? "waiting_external" : "failed"}"`) : "";
+  const cancel = button("取消", "job-status", "small ghost", `data-id="${j.id}" data-status="cancelled"`);
+  if (j.kind === "text" || j.kind === "review") {
+    const result = button(j.result_text ? "查看结果" : "回填文本", "text-result", "small primary", `data-id="${j.id}"`);
+    return j.status === "completed" ? result + inspect : result + fail + cancel + inspect;
+  }
+  return button("回填", "upload", "small primary", `data-id="${j.shot_id}" data-job="${j.id}"`) + fail + cancel + inspect;
+}
+function externalPrompt(job) {
+  const params = job.parameters || {};
+  return [
+    job.prompt || "",
+    params.style ? `视觉风格：${params.style}` : "",
+    params.style_anchor ? `固定视觉锚点：${params.style_anchor}` : "",
+    params.ratio ? `画幅：${params.ratio}` : "",
+    params.duration ? `时长：${params.duration}s` : "",
+    params.camera ? `运镜：${params.camera}` : "",
+    job.reference_asset_id ? `参考素材ID：${job.reference_asset_id}` : "",
+  ].filter(Boolean).join("\n");
+}
+function costState(job) {
+  if (job.cost_status === "confirmed" && Number.isInteger(job.actual_cost_cents))
+    return { label: `实付 ¥${money(job.actual_cost_cents / 100)}`, cls: "good" };
+  if (job.cost_status === "unknown")
+    return { label: `未知待核对 ¥${money(jobCents(job) / 100)}`, cls: "warm" };
+  return { label: `预估 ¥${money(jobCents(job) / 100)}`, cls: "" };
+}
+function taskRow(job) {
+  const cost = costState(job);
+  return `<tr data-job-row="${job.id}"><td>${esc(job.shot_title)}<small>${esc((job.batch_id || "").slice(-8))}</small></td><td>${esc(job.model)}<small>${job.seed == null ? "独立采样" : "seed " + job.seed}</small></td><td>${kindNames[job.kind] || job.kind}</td><td data-job-cost><span class="pill ${cost.cls}">${cost.label}</span></td><td data-job-status><span class="pill ${job.status === "completed" ? "good" : job.status === "waiting_external" ? "warm" : ""}">${statusNames[job.status] || job.status}</span>${job.error ? `<small>${esc(job.error)}</small>` : ""}</td><td data-job-actions><div class="actions">${jobActions(job)}</div></td></tr>`;
+}
+function jobDetailModal(jobId) {
+  const job = p.jobs.find((item) => item.id === jobId);
+  if (!job) return;
+  showModal(`<div class="detail-modal"><div class="lightbox-head"><div><h2>${esc(job.shot_title)}</h2><p>${kindNames[job.kind] || job.kind} · ${esc(job.model)} · ${statusNames[job.status] || job.status}</p></div>${button("关闭", "close-modal", "ghost")}</div><h3>完整外部执行提示词</h3><pre>${esc(externalPrompt(job))}</pre><h3>冻结参数</h3><pre>${esc(JSON.stringify(job.parameters || {}, null, 2))}</pre>${job.reference_asset_id ? `<p>参考素材：${esc(job.reference_asset_id)}</p>` : ""}<div class="actions">${button("复制完整提示词", "copy-prompt", "primary", `data-id="${job.id}"`)}</div></div>`);
+}
+function tasks() {
+  const summary = p.cost_summary || { confirmed: 0, unknown: 0, estimated: 0 };
+  return `${head("任务中心", "批次固定条件，候选改变种子；失败只补做相关任务。", button(icon("download") + "导出任务 JSON", "tasks-export", "ghost") + button(icon("plus") + "建立批次", "batch", "primary"))}${notice("“待外部执行”未调用模型；“排队中/运行中”只出现在 API 岗位。实付、未知待核对、预估三态独立统计，排队和预估都不等于实际扣费。")}<div class="stats cost-stats">${[["confirmed", "已确认实付", summary.confirmed, "good"], ["unknown", "未知待核对", summary.unknown, "warm"], ["estimated", "当前预估", summary.estimated, ""]].map(([key, label, cents, cls]) => `<div class="stat" data-cost-card="${key}"><div class="label">${label}</div><div class="value" data-cost-value="${key}">¥${money(cents / 100)}</div><span class="pill ${cls}">${label}</span></div>`).join("")}</div>${
+    p.jobs.length
+      ? `<div class="panel"><div class="panel-head"><h2 data-job-total>${p.jobs.length} 个候选任务</h2><small>任务参数冻结 · 双模执行</small></div><div class="table-wrap"><table><thead><tr><th>镜头 / 批次</th><th>模型 / 种子</th><th>类型</th><th>费用状态</th><th>状态</th><th>操作</th></tr></thead><tbody>${[...p.jobs].reverse().map(taskRow).join("")}</tbody></table></div></div>`
+      : empty("还没有生成任务", "先配置一个文本、图像、视频、配音或预检岗位，再为镜头建立任务。", button("配置模型岗位", "nav", "primary", 'data-view="models"'))
+  }`;
+}
+function review() {
+  let total = 0;
+  const reviewReady = !!p.final_asset && !!p.binding_valid;
+  return `${head("剪辑与审核", "导出镜头与素材交给剪辑器，完成后导回成片逐项检查。", button("故事板连播", "play-animatic", "ghost") + button(icon("download") + "导出项目包", "export", "primary"))}<div class="two-col"><section><div class="panel panel-pad"><h2 class="section-title">剪辑清单预览</h2><p class="row-note">按镜头顺序和手工时长排列，尚不支持自动渲染、入出点或音轨编辑。</p><div class="timeline">${activeShots()
+    .map((s) => {
+      total += s.duration;
+      return `<div class="timeline-block ${s.selected ? "" : "missing"}"><strong>${esc(s.title)}</strong><span>${s.duration}s · ${s.selected ? "已采用" : "缺少画面"}</span></div>`;
+    })
+    .join(
+      "",
+    )}</div><div class="time-labels"><span>00:00</span><span>合计 ${total.toFixed(1)} 秒 / 目标 ${p.brief.duration} 秒</span></div><div class="actions">${button("下载字幕草稿 SRT", "srt-export", "small ghost")}${button("确认素材采用", "approve", "small", 'data-stage="assets"')}</div></div><div class="panel panel-pad"><div class="shot-editor-head"><h2>故事板连播</h2>${button("按配音校正时长", "align-durations", "small ghost")}</div><div id="animatic-stage" class="final-preview"><span class="muted">点击右上角“故事板连播”审看全片节奏</span></div><p class="row-note">使用各镜头采用的视频/关键帧与配音顺序连播，并压低播放项目 BGM；无 FFmpeg 也可审片。</p></div><div class="panel panel-pad"><div class="shot-editor-head"><h2>成片预览</h2>${button("本地渲染成片", "render-final", "small ghost")}${button(icon("upload") + "导入成片", "upload-final", "small")}</div>${p.final_asset ? `<div class="final-preview">${media(p.final_asset, true)}</div><p class="row-note">${esc(p.final_asset.name)} · ${(p.final_asset.bytes / 1024 / 1024).toFixed(2)} MB · ${esc(p.final_asset.created_at)}<br><span class="pill ${p.binding_valid ? "good" : "warm"}">${p.binding_valid ? "成片已绑定当前镜头顺序、采用素材与时长" : "成片已失效：分镜、采用或时长已变化，请重新导入"}</span></p>` : empty("尚未导入成片", "请在外部剪辑器完成视频，再导入 MP4 或 MOV。")}<div class="actions">${button("确认剪辑交接", "approve", "ghost", 'data-stage="assembly"')}</div></div></section><aside><form class="panel panel-pad" data-form="review"><h2 class="section-title">人工审核清单</h2>${p.final_asset && !p.binding_valid ? notice("当前成片与分镜、采用素材或时长不一致。可保存审核意见，但审核通过前必须重新导入成片。") : ""}<div class="checks">${[
+    ["picture", "画面无明显问题，角色与动作符合脚本"],
+    ["audio", "配音、音乐和字幕已完整播放检查"],
+    ["rights", "素材、字体、音乐及人物使用权已确认"],
+    ["spec", "画幅、时长、平台标识与发布规格已核对"],
+  ]
+    .map(
+      ([k, t]) =>
+        `<label class="check"><input type="checkbox" name="${k}" ${p.review.checks[k] ? "checked" : ""} ${reviewReady ? "" : "disabled"}>${t}</label>`,
+    )
+    .join(
+      "",
+    )}</div><div class="field"><label for="review-notes">审核意见 / 修改记录</label><textarea name="notes" id="review-notes" placeholder="记录具体时间点、问题及修订情况…">${esc(p.review.notes)}</textarea></div><div class="form-actions"><button type="submit" class="primary small">保存审核</button>${button("审核通过", "approve", "small ghost", `data-stage="review" ${reviewReady ? "" : "disabled"}`)}</div></form><div class="review-status"><span class="pill ${p.approvals.review ? "good" : "warm"}">${p.approvals.review ? "人工审核已通过" : "草稿 · 尚未审核通过"}</span><p class="row-note">审核确认时间：${esc(p.approvals.review || "未确认")}<br>发布由你在外部平台手动完成，本版本没有自动发布功能。</p></div><div class="panel panel-pad"><h2 class="section-title">项目包包含</h2><ul class="export-list"><li>任务书、脚本、分镜和时间线 JSON</li><li>模型岗位、任务种子与参数快照</li><li>全部候选、当前成片和采用记录</li><li>基于镜头时长的 SRT 字幕草稿</li><li>人工审核记录与交接提示</li></ul></div></aside></div>`;
+}
+function projectsPage() {
+  return `${head("全部项目", "每条视频拥有独立脚本、岗位配置、候选与确认记录。", button(icon("plus") + "新建项目", "new-project", "primary") + button(showArchivedProjects ? "隐藏已归档项目" : "显示已归档项目", "toggle-archived-projects", "ghost"))}<div class="project-grid">${projects.map((x) => `<article class="project-card ${x.archived_at ? "archived" : ""}" data-action="open-project" data-id="${x.id}" tabindex="0"><div class="badge-line"><span class="pill ${x.demo ? "warm" : ""}">${x.demo ? "示例项目" : "本地项目"}</span><span class="pill">${x.brief.ratio}</span>${x.archived_at ? '<span class="pill warm">已归档</span>' : ""}${x.has_final ? `<span class="pill ${x.binding_valid ? "good" : "warm"}">${x.binding_valid ? "成片已绑定" : "成片待重导"}</span>` : ""}</div><h2>${esc(x.name)}</h2><p>${esc(x.brief.topic || "尚未填写视频主题")}</p><progress class="project-progress" value="${stageKeys.filter((k) => x.approvals[k]).length}" max="6" aria-label="已确认阶段"></progress><footer><span>${x.shot_count} 个镜头 · ${x.job_count || 0} 任务 · ${x.brief.duration}s</span><span>${stageKeys.filter((k) => x.approvals[k]).length}/6 已确认</span></footer><div class="actions">${button(x.archived_at ? "恢复项目" : "归档项目", "project-archive", "small ghost", `data-id="${x.id}" data-rev="${x.rev}" data-archived="${x.archived_at ? "1" : "0"}`)}</div></article>`).join("")}</div>`;
+}
+async function setProjectArchived(id, rev, archived) {
+  try {
+    await api(`/api/projects/${id}/${archived ? "restore_project" : "archive_project"}`, { rev });
+    await refreshList();
+    if (p.id === id) p = await api(`/api/projects/${id}`);
+    render();
+    toast(archived ? "项目已恢复" : "项目已归档，可随时恢复");
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+function help() {
+  return `${head("使用与接手", "使用说明与后续开发约定随代码一起保存，便于交给其他 AI。")}<div class="two-col"><section class="panel panel-pad help-section"><h2>第一次使用</h2><ol><li>新建项目，在任务书填写主题、画幅、时长与预算，保存并确认。</li><li>在外部文本模型生成脚本，粘贴、保存并确认；按行建立分镜。</li><li>逐个补全画面、运镜和提示词，进入流程确认，确认分镜。</li><li>配置模型岗位，为图片、视频或配音建立多候选批次，下载任务 JSON。</li><li>在外部模型执行，按任务回填真实文件，评分并采用镜头画面。</li><li>确认素材采用，导出项目包，在外部剪辑器制作。</li><li>导回成片，确认剪辑交接，保存四项人工审核，再确认通过。</li></ol><h2 class="subsection">保存与恢复</h2><p>所有表单点击“保存”后写入本机 SQLite。关闭网页不会丢失已保存数据；未保存修改会提示。重启服务后可继续。示例项目只有脚本和分镜，不含生成结果。</p><p>离开 WorkBuddy 后，在 Finder 双击工作区根目录里的 <code>启动视频工作台.command</code>。保持打开的终端窗口运行，浏览器访问 <code>http://127.0.0.1:8765</code>。停止请在终端按 Ctrl+C。</p><h2 class="subsection">备份</h2><p>停止服务后，把数据库与 <code>media/</code> 备份到主项目 <code>backups/日期-版本/</code>（已 gitignore），或外部磁盘；不要复制整个项目到自身，也不要在“视频流”外层新建备份目录。<code>data/</code> 包含真实素材，不能作为临时文件清理。项目导出包可用于交接，v0.1 暂不支持重新导入项目包。</p></section><aside><div class="panel panel-pad help-section"><h2>随项目提供的文档</h2><div class="schema-card"><strong>README.md</strong> — 项目入口与目录<br><strong>使用说明.md</strong> — 安装、启动、完整操作与排错<br><strong>迭代升级说明.md</strong> — 优先级、迁移和验收约定<br><strong>AI接手说明.md</strong> — 给其他 AI 的当前状态与任务边界<br><strong>待完成与后续执行清单.md</strong> — 缺陷、优先级与验收条件<br><strong>AI台账.md</strong> — 本次文件变更清单</div><p>把整个项目文件夹交给其他 AI，先让它阅读 <code>AI接手说明.md</code>。无需依赖本次对话，也无需安装 WorkBuddy。</p></div><div class="panel panel-pad help-section"><h2>已实现 / 待开发</h2><p>已实现：本地持久化、项目分镜、双模模型岗位、持久队列、三态费用、素材多轨、灯箱 A/B、拖拽上传、故事板连播、配音校时、可读轨道导出与本地 FFmpeg 渲染。</p><p>外部依赖：云端生成需在 config.local.json 配置供应商并用 --set-key 写入钥匙串；本地 Ollama 可免 Key。FFmpeg 未安装时仍可连播和导出，但无法本地渲染。</p><p>密钥不会进入前端、数据库、日志或项目包；统一使用系统钥匙串或后端环境变量。</p></div></aside></div>`;
+}
+function formKey(f) {
+  return [f.dataset.form, f.dataset.id || "", f.dataset.shot || ""].join("|");
+}
+function captureDrafts() {
+  return [...document.querySelectorAll('#page form[data-dirty="true"]')]
+    .filter((f) => f !== savingForm)
+    .map((f) => ({
+      key: formKey(f),
+      fields: [...f.elements]
+        .filter((x) => x.name)
+        .map((x) => ({
+          name: x.name,
+          value: x.value,
+          checked: x.checked,
+          type: x.type,
+        })),
+    }));
+}
+function restoreDrafts(drafts) {
+  for (const draft of drafts) {
+    const f = [...document.querySelectorAll("#page form")].find(
+      (x) => formKey(x) === draft.key,
+    );
+    if (!f) continue;
+    f.dataset.dirty = "true";
+    for (const v of draft.fields) {
+      const el = f.elements.namedItem(v.name);
+      if (!el) continue;
+      if (v.type === "checkbox") el.checked = v.checked;
+      else el.value = v.value;
+    }
+  }
+  dirty = !!document.querySelector('#page form[data-dirty="true"]');
+  if (dirty && $(".top-actions .save"))
+    $(".top-actions .save").textContent = "有未保存的修改";
+}
+async function mutate(action, body = {}, success = "已保存") {
+  if (busy) return false;
+  const drafts = captureDrafts();
+  const pid = p.id,
+    token = ++reqSeq;
+  busy = true;
+  try {
+    const data = await api(`/api/projects/${pid}/${action}`, {
+      ...body,
+      rev: p.rev,
+    });
+    if (token !== reqSeq || p.id !== pid || data.id !== pid) return false;
+    p = data;
+    dirty = false;
+    await refreshList();
+    render();
+    restoreDrafts(drafts);
+    if (success) toast(success);
+    return true;
+  } catch (e) {
+    if (token === reqSeq) toast(e.message, true);
+    return false;
+  } finally {
+    busy = false;
+    savingForm = null;
+  }
+}
+function showModal(html) {
+  const d = $("#modal");
+  d.innerHTML = html;
+  d.showModal();
+  d.querySelector("input,select,button")?.focus();
+}
+function newProjectModal() {
+  showModal(
+    `<form data-form="new-project"><h2>开始一个新故事</h2><p>创建独立项目；从任务书开始，逐步完成镜头与成片。</p>${field("项目名称", "name", "", "text")}<label class="check"><input type="checkbox" name="copy_from" value="${p.id}">复制当前项目的 6 个模型岗位、视觉风格与参考图</label><div class="actions">${button("取消", "close-modal", "ghost")}<button class="primary" type="submit">创建项目 ${icon("arrow")}</button></div></form>`,
+  );
+}
+function batchModal(id) {
+  if (!canLeave()) return;
+  const shots = activeShots();
+  const roles = p.roles.filter((r) => shots.length || r.kind === "text");
+  if (!roles.length) {
+    toast("请先建立分镜", true);
+    return;
+  }
+  const preferred = id ? "image" : shots.length ? "image" : "writer";
+  showModal(
+    `<form data-form="batch"><h2>建立执行任务</h2><p>任务参数在此冻结。手动岗位导出后外部执行；API 岗位经付费确认后进入后台队列。</p><div class="field"><label for="batch-role">模型岗位</label><select name="role_id" id="batch-role">${roles.map((r) => `<option value="${r.id}" data-kind="${r.kind}" data-mode="${r.mode || "manual"}" ${r.id === preferred ? "selected" : ""}>${esc(r.name)} / ${esc(r.model || "未配置")} / ${r.mode === "api" ? "API" : "手动"}</option>`).join("")}</select></div><div class="field" data-batch-scope="shot"><label for="batch-shot">执行镜头</label><select name="shot_id" id="batch-shot">${shots.map((s) => `<option value="${s.id}" ${s.id === (id || selectedShot) ? "selected" : ""}>${esc(s.title)}</option>`).join("")}<option value="all">全部 ${shots.length} 个镜头</option></select></div><div class="form-grid" data-batch-scope="visual">${field("每镜头候选数（1～8）", "count", 2, "number")}${field("起始种子", "seed", 42, "number")}</div><div class="form-grid">${field("每个任务预估费用（¥）", "unit_cost", 0, "number", true)}</div><p class="row-note" data-batch-scope="visual">支持种子的岗位将使用连续种子；不支持的记为独立采样。</p><p class="row-note" data-batch-scope="text">文本任务按全片建立，任务包会带上任务书、脚本、输出格式和验收要求。</p><p class="row-note" data-batch-scope="review">预检任务引用已采用素材，不携带画幅、运镜等生成参数。</p><p class="row-note" data-batch-scope="audio">配音任务按镜头旁白建立，每次 1 条；macOS say 可零成本试音。</p><div id="batch-budget" class="hint-box">正在读取全库单日额度…</div><p class="row-note">预计累计费用不得超过项目预算；API 批次还必须满足全库跨项目单日限额。</p><label class="check"><input type="checkbox" name="confirm_paid" value="1">若岗位为 API 自动执行，我确认任务数 × 单价及单日预算，并同意提交付费任务</label><div class="actions">${button("取消", "close-modal", "ghost")}<button type="submit" class="primary">建立任务</button></div></form>`,
+  );
+  updateBatchScope();
+  loadBatchBudget();
+}
+async function loadBatchBudget() {
+  const box = $("#batch-budget");
+  if (!box) return;
+  try {
+    const budget = await api("/api/budget");
+    box.textContent = `全库今日：已用 ¥${money(budget.used / 100)} · 已确认实付 ¥${money(budget.confirmed / 100)} · 未知 ¥${money(budget.unknown / 100)} · 预估 ¥${money(budget.estimated / 100)}${budget.limit ? ` · 限额 ¥${money(budget.limit / 100)} · 剩余 ¥${money(budget.remaining / 100)}` : " · 未设置单日限额"}`;
+  } catch (error) {
+    box.textContent = "单日额度读取失败：" + error.message;
+  }
+}
+function updateBatchScope() {
+  const sel = $("#batch-role");
+  if (!sel) return;
+  const kind = sel.selectedOptions[0]?.dataset.kind || "image";
+  const allowed = {
+    shot: ["image", "video", "audio", "review"],
+    visual: ["image", "video"],
+    audio: ["audio"],
+    text: ["text"],
+    review: ["review"],
+  };
+  document.querySelectorAll("[data-batch-scope]").forEach((el) => {
+    el.hidden = !(allowed[el.dataset.batchScope] || []).includes(kind);
+  });
+}
+function textResultModal(jobId) {
+  const job = p.jobs.find((j) => j.id === jobId);
+  if (!job) return;
+  showModal(
+    `<form data-form="text-result" data-id="${job.id}"><h2>${esc(job.shot_title)} · 文本结果</h2><p>粘贴外部模型返回的纯文本或分镜 JSON。应用前必须预览；分镜结果会更新已有镜头并自动追加多余镜头，不删除素材。</p><textarea name="text" class="script-area">${esc(job.result_text || "")}</textarea><div id="text-preview" class="preview-box"></div><div class="actions">${button("取消", "close-modal", "ghost")}${button("预览写入 / 新增", "preview-text", "ghost", `data-id="${job.id}"`)}${job.role_id === "writer" ? button("确认写入脚本", "apply-text", "primary", `data-id="${job.id}" disabled`) : ""}${job.role_id === "storyboard" ? button("确认应用到分镜", "apply-text", "primary", `data-id="${job.id}" disabled`) : ""}<button type="submit">保存结果</button></div></form>`,
+  );
+}
+async function previewTextResult(jobId) {
+  const form = document.querySelector(`form[data-form="text-result"][data-id="${jobId}"]`);
+  if (!form) return;
+  const text = form.elements.text.value;
+  try {
+    p = await api(`/api/projects/${p.id}/job_text_result`, { rev: p.rev, job_id: jobId, text });
+    const preview = await api(`/api/projects/${p.id}/preview_text_result`, { rev: p.rev, job_id: jobId });
+    const box = $("#text-preview");
+    if (preview.kind === "writer") {
+      box.innerHTML = `<strong>将写入脚本：</strong><pre>${esc(preview.script)}</pre>`;
+    } else {
+      box.innerHTML = `<strong>将更新 ${preview.update_count} 个镜头，新增 ${preview.append_count} 个镜头：</strong><div class="table-wrap"><table><thead><tr><th>序号</th><th>动作</th><th>写入内容</th></tr></thead><tbody>${preview.rows.map((row) => `<tr><td>${row.index}</td><td>${row.action === "append" ? "新增" : "更新"}</td><td><pre>${esc(JSON.stringify(row.after, null, 2))}</pre></td></tr>`).join("")}</tbody></table></div>`;
+    }
+    box.dataset.ready = "true";
+    form.querySelector('[data-action="apply-text"]')?.removeAttribute("disabled");
+    toast("预览已生成，请确认后再应用");
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+function findCandidate(assetId) {
+  for (const shot of p.shots) {
+    const asset = shot.candidates.find((item) => item.id === assetId);
+    if (asset) return { shot, asset };
+  }
+  return null;
+}
+function lightboxModal(assetId) {
+  const found = findCandidate(assetId);
+  if (!found) return;
+  showModal(`<div class="lightbox"><div class="lightbox-head"><div><h2>${esc(found.asset.name)}</h2><p>${esc(found.shot.title)} · ${(found.asset.bytes / 1024 / 1024).toFixed(2)} MB · ${esc((found.asset.sha256 || "").slice(0, 16))}</p></div>${button("关闭", "close-modal", "ghost")}</div><div class="lightbox-media">${media(found.asset, true)}</div></div>`);
+}
+function toggleCompare(assetId) {
+  if (compareIds.includes(assetId)) compareIds = compareIds.filter((id) => id !== assetId);
+  else {
+    if (compareIds.length >= 2) {
+      toast("A/B 对比最多选择两份素材", true);
+      return;
+    }
+    compareIds.push(assetId);
+  }
+  render();
+}
+function compareModal() {
+  if (compareIds.length !== 2) return;
+  const items = compareIds.map(findCandidate).filter(Boolean);
+  if (items.length !== 2) return;
+  showModal(`<div class="compare-modal"><div class="lightbox-head"><div><h2>A / B 同屏对比</h2><p>视频可同步播放、暂停与跳转；图片可并排检查细节。</p></div>${button("关闭", "close-modal", "ghost")}</div><div class="compare-grid">${items.map(({ shot, asset }, index) => `<section><h3>${index === 0 ? "A" : "B"} · ${esc(asset.name)}</h3><p>${esc(shot.title)}</p><div class="compare-media" data-compare-media="${index}">${media(asset, true)}</div></section>`).join("")}</div><div class="actions">${button("同步播放 / 暂停", "compare-sync", "primary")}</div></div>`);
+}
+function syncComparePlayback() {
+  const videos = [...document.querySelectorAll("[data-compare-media] video")];
+  if (!videos.length) return;
+  if (videos[0].paused) videos.forEach((video) => video.play().catch(() => {}));
+  else videos.forEach((video) => video.pause());
+}
+function uploadFile(sid, jobId, final = false, target = null) {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.multiple = target === "candidate" && !jobId;
+  input.accept = final
+    ? ".mp4,.mov"
+    : target === "reference"
+      ? ".png,.jpg,.jpeg,.webp"
+      : target === "bgm"
+        ? ".mp3,.wav,.m4a"
+        : ".png,.jpg,.jpeg,.webp,.mp4,.mov,.mp3,.wav,.m4a";
+  input.addEventListener("change", () => uploadFiles([...input.files], sid, jobId, final, target));
+  input.click();
+}
+async function uploadFiles(files, sid, jobId, final = false, target = null) {
+  const list = [...files];
+  if (!list.length) return;
+  if (list.some((file) => file.size > 100 * 1024 * 1024)) {
+    toast("素材上限100MB，请先压缩或转码", true);
+    return;
+  }
+  if (busy) {
+    toast("正在处理上一项操作，请稍候", true);
+    return;
+  }
+  const drafts = captureDrafts();
+  const pid = p.id,
+    token = ++reqSeq;
+  let imported = false;
+  busy = true;
+  toast(`正在导入 ${list.length} 个本机素材…`);
+  try {
+    for (const file of list) {
+      const q = new URLSearchParams({
+        name: file.name,
+        rev: p.rev,
+        target: target || (final ? "final" : "candidate"),
+      });
+      if (sid) q.set("shot_id", sid);
+      if (jobId) q.set("job_id", jobId);
+      const response = await fetch(`/api/projects/${pid}/upload?${q}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: file,
+      });
+      const data = await response.json();
+      if (!response.ok) throw Error(data.error || "导入失败");
+      if (token !== reqSeq || p.id !== pid || data.id !== pid) {
+        toast("项目已切换，素材已保存在原项目，未写入当前界面", true);
+        return;
+      }
+      p = data;
+      imported = true;
+    }
+    await refreshList();
+    render();
+    restoreDrafts(drafts);
+    if (drafts.length) dirty = true;
+    toast(`${list.length} 个素材已导入并保存至本机`);
+  } catch (error) {
+    if (imported && p.id === pid) {
+      render();
+      restoreDrafts(drafts);
+    }
+    toast(error.message, true);
+  } finally {
+    busy = false;
+  }
+}
+async function download(kind) {
+  if (!canLeave()) return;
+  const names = {
+      export: "frameflow-project.zip",
+      tasks: "tasks.json",
+      subtitles: "subtitles-draft.srt",
+    },
+    types = {
+      export: "application/zip",
+      tasks: "application/json",
+      subtitles: "text/plain",
+    },
+    pid = p.id;
+  toast("正在生成导出文件…");
+  try {
+    const r = await fetch(`/api/projects/${pid}/${kind}`);
+    const ct = r.headers.get("Content-Type") || "";
+    if (!r.ok) {
+      let msg = "导出失败，请查看服务终端";
+      if (ct.includes("json")) {
+        try {
+          msg = (await r.json()).error || msg;
+        } catch (e) {}
+      }
+      toast(msg, true);
+      return;
+    }
+    if (!ct.includes(types[kind])) {
+      toast("导出内容类型异常，请重试或查看服务终端", true);
+      return;
+    }
+    const blob = await r.blob(),
+      url = URL.createObjectURL(blob),
+      a = document.createElement("a");
+    a.href = url;
+    a.download = names[kind] || "export";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    toast("导出完成");
+  } catch (e) {
+    toast("导出失败：" + e.message, true);
+  }
+}
+document.addEventListener("click", async (e) => {
+  const el = e.target.closest("[data-action]");
+  if (!el) return;
+  e.preventDefault();
+  const a = el.dataset.action;
+  switch (a) {
+    case "nav":
+      go(el.dataset.view);
+      break;
+    case "new-project":
+      if (canLeave()) newProjectModal();
+      break;
+    case "close-modal":
+      $("#modal").close();
+      break;
+    case "lightbox":
+      lightboxModal(el.dataset.id);
+      break;
+    case "compare-toggle":
+      toggleCompare(el.dataset.id);
+      break;
+    case "compare-open":
+      compareModal();
+      break;
+    case "compare-sync":
+      syncComparePlayback();
+      break;
+    case "job-detail":
+      jobDetailModal(el.dataset.id);
+      break;
+    case "preview-text":
+      await previewTextResult(el.dataset.id);
+      break;
+    case "upload-bgm":
+      uploadFile(null, null, false, "bgm");
+      break;
+    case "clear-bgm":
+      if (p.bgm_asset) await mutate("bgm", { asset_id: null }, "BGM 已清除");
+      break;
+    case "toggle-archived-candidates":
+      showArchivedCandidates = !showArchivedCandidates;
+      render();
+      break;
+    case "toggle-archived-projects":
+      showArchivedProjects = !showArchivedProjects;
+      try {
+        await refreshList();
+        render();
+      } catch (error) {
+        toast(error.message, true);
+      }
+      break;
+    case "project-archive":
+      await setProjectArchived(el.dataset.id, Number(el.dataset.rev), el.dataset.archived === "1");
+      break;
+    case "open-project":
+      await openProject(el.dataset.id);
+      break;
+    case "continue": {
+      const k = stageKeys.find((k) => !p.approvals[k]) || "review";
+      openStage(k);
+      break;
+    }
+    case "edit-brief":
+      openStage("brief");
+      break;
+    case "stage":
+      openStage(el.dataset.stage);
+      break;
+    case "flow-tab":
+      if (canLeave()) {
+        dirty = false;
+        flowTab = el.dataset.tab;
+        render();
+      }
+      break;
+    case "open-shot":
+      if (canLeave()) {
+        dirty = false;
+        selectedShot = el.dataset.id;
+        view = "shots";
+        render();
+      }
+      break;
+    case "choose-shot":
+      if (canLeave()) {
+        dirty = false;
+        selectedShot = el.dataset.id;
+        compareIds = [];
+        render();
+      }
+      break;
+    case "shot-candidates":
+      if (canLeave()) {
+        dirty = false;
+        selectedShot = el.dataset.id;
+        view = "candidates";
+        render();
+      }
+      break;
+    case "add-shot":
+      if (canLeave() && (await mutate("add_shot"))) {
+        selectedShot = p.shots.at(-1).id;
+        view = "shots";
+        render();
+      }
+      break;
+    case "move-shot":
+      if (canLeave())
+        await mutate("move_shot", {
+          shot_id: el.dataset.id,
+          direction: el.dataset.direction,
+        });
+      break;
+    case "insert-shot":
+      if (canLeave() && (await mutate("insert_shot", { after_id: el.dataset.id }, "已插入镜头"))) {
+        const idx = p.shots.findIndex((s) => s.id === el.dataset.id);
+        selectedShot = p.shots[idx + 1]?.id || selectedShot;
+        render();
+      }
+      break;
+    case "duplicate-shot":
+      if (canLeave() && (await mutate("duplicate_shot", { shot_id: el.dataset.id }, "已复制镜头"))) {
+        const idx = p.shots.findIndex((s) => s.id === el.dataset.id);
+        selectedShot = p.shots[idx + 1]?.id || selectedShot;
+        render();
+      }
+      break;
+    case "archive-shot":
+      if (canLeave()) await mutate("archive_shot", { shot_id: el.dataset.id }, "镜头已归档");
+      break;
+    case "restore-shot":
+      if (canLeave()) await mutate("restore_shot", { shot_id: el.dataset.id }, "镜头已恢复");
+      break;
+    case "build-prompt":
+      if (dirty) {
+        toast("请先保存镜头编辑", true);
+        break;
+      }
+      await mutate("build_prompt", { shot_id: el.dataset.id }, "提示词已重建");
+      break;
+    case "split-script":
+      if (dirty) {
+        toast("请先保存脚本", true);
+        break;
+      }
+      if (await mutate("split_script", {}, "分镜草稿已建立，请补充画面描述")) {
+        selectedShot = p.shots[0].id;
+        view = "shots";
+        render();
+      }
+      break;
+    case "approve":
+      if (dirty) {
+        toast("请先保存当前编辑，再进行确认", true);
+        break;
+      }
+      await mutate("approve", { stage: el.dataset.stage }, "阶段已人工确认");
+      break;
+    case "batch":
+      batchModal(el.dataset.id);
+      break;
+    case "test-provider": {
+      const role = p.roles.find((r) => r.id === el.dataset.id);
+      if (!role) break;
+      try {
+        const result = await api("/api/providers/test", { name: role.provider });
+        toast(result.ok ? "连接成功" : result.error || "连接失败", !result.ok);
+      } catch (err) {
+        toast(err.message, true);
+      }
+      break;
+    }
+    case "save-default-roles": {
+      const roles = p.roles.map((role) => {
+        const form = document.querySelector(`form[data-form="role"][data-id="${role.id}"]`);
+        if (!form) return role;
+        return {
+          ...role,
+          provider: form.querySelector(`[name="provider-${role.id}"]`)?.value || "",
+          model: form.querySelector(`[name="model-${role.id}"]`)?.value || "",
+          notes: form.querySelector(`[name="notes-${role.id}"]`)?.value || "",
+          mode: form.querySelector(`[name="mode-${role.id}"]`)?.value || "manual",
+          seed: !!form.querySelector('[name="seed"]')?.checked,
+        };
+      });
+      try {
+        await api("/api/settings", { default_roles: roles });
+        p.roles = roles;
+        dirty = false;
+        render();
+        toast("已保存为全局默认岗位");
+      } catch (err) {
+        toast(err.message, true);
+      }
+      break;
+    }
+    case "upload":
+      uploadFile(el.dataset.id, el.dataset.job);
+      break;
+    case "upload-final":
+      uploadFile(null, null, true);
+      break;
+    case "render-final": {
+      if (!window.confirm("本地渲染会占用 CPU，且需要已配置 ffmpeg。现在开始？")) break;
+      try {
+        toast("正在本地渲染，可能需要较长时间…");
+        const data = await api(`/api/projects/${p.id}/render`, {
+          rev: p.rev,
+          confirm_render: true,
+        });
+        p = data;
+        dirty = false;
+        await refreshList();
+        render();
+        toast("本地成片已生成并绑定");
+      } catch (err) {
+        toast(err.message, true);
+      }
+      break;
+    }
+    case "select":
+      if (dirty) {
+        toast("请先保存候选评价", true);
+        break;
+      }
+      await mutate(
+        "select",
+        { shot_id: el.dataset.shot, asset_id: el.dataset.id, slot: el.dataset.slot },
+        "已采用到对应轨道",
+      );
+      break;
+    case "clear-slot":
+      if (dirty) {
+        toast("请先保存候选评价", true);
+        break;
+      }
+      await mutate(
+        "clear_slot",
+        { shot_id: el.dataset.shot, slot: el.dataset.slot },
+        "已取消采用",
+      );
+      break;
+    case "archive-candidate":
+      await mutate("archive_candidate", { asset_id: el.dataset.id }, "候选已归档");
+      break;
+    case "restore-candidate":
+      await mutate("restore_candidate", { asset_id: el.dataset.id }, "候选已恢复");
+      break;
+    case "upload-reference":
+      uploadFile(null, null, false, "reference");
+      break;
+    case "play-animatic":
+      playAnimatic();
+      break;
+    case "align-durations":
+      if (canLeave()) await mutate("align_durations", {}, "已按配音时长校正镜头");
+      break;
+    case "text-result":
+      textResultModal(el.dataset.id);
+      break;
+    case "copy-prompt": {
+      const job = p.jobs.find((j) => j.id === el.dataset.id);
+      if (job) {
+        try {
+          await navigator.clipboard.writeText(externalPrompt(job));
+          toast("完整提示词已复制");
+        } catch {
+          toast("浏览器未允许剪贴板，请从任务 JSON 查看", true);
+        }
+      }
+      break;
+    }
+    case "apply-text":
+      if ($("#text-preview")?.dataset.ready !== "true") {
+        toast("请先点击“预览写入 / 新增”，确认后再应用", true);
+        break;
+      }
+      if (await mutate("apply_text_result", { job_id: el.dataset.id }, "文本结果已应用")) $("#modal").close();
+      break;
+    case "sync-script":
+      await mutate("sync_script", {}, "旁白已按行同步到现有镜头");
+      break;
+    case "job-status":
+      await mutate(
+        "job_status",
+        {
+          job_id: el.dataset.id,
+          status: el.dataset.status,
+          error: el.dataset.status === "failed" ? "人工标记外部执行失败" : "",
+        },
+        "任务状态已更新",
+      );
+      break;
+    case "export":
+      download("export");
+      break;
+    case "tasks-export":
+      download("tasks");
+      break;
+    case "srt-export":
+      download("subtitles");
+      break;
+  }
+});
+let animaticTimer = null,
+  animaticAudio = null,
+  animaticBgm = null;
+function stopAnimatic() {
+  if (animaticTimer) clearTimeout(animaticTimer);
+  animaticTimer = null;
+  if (animaticAudio) animaticAudio.pause();
+  animaticAudio = null;
+  if (animaticBgm) animaticBgm.pause();
+  animaticBgm = null;
+}
+function playAnimatic() {
+  const stage = $("#animatic-stage");
+  const shots = activeShots();
+  if (!stage || !shots.length) {
+    toast("还没有可连播的镜头", true);
+    return;
+  }
+  stopAnimatic();
+  if (p.bgm_asset) {
+    animaticBgm = new Audio(`/media/${encodeURIComponent(p.bgm_asset.file)}`);
+    animaticBgm.loop = true;
+    animaticBgm.volume = 0.18;
+    animaticBgm.play().catch(() => {});
+  }
+  let index = 0;
+  const step = () => {
+    if (index >= shots.length) {
+      stage.innerHTML = '<span class="muted">连播结束</span>';
+      return;
+    }
+    const shot = shots[index];
+    const picture = slotAsset(shot, "clip") || slotAsset(shot, "keyframe");
+    if (!picture) {
+      stage.innerHTML = `<div class="animatic-missing">${esc(shot.title)} · 缺少画面</div>`;
+    } else {
+      stage.innerHTML = `${media(picture, false)}<div class="animatic-caption">${esc(shot.narration || "")}</div>`;
+      const video = stage.querySelector("video");
+      if (video) {
+        video.muted = true;
+        video.play().catch(() => {});
+      }
+      const voice = slotAsset(shot, "voice");
+      if (voice) {
+        animaticAudio = new Audio(`/media/${encodeURIComponent(voice.file)}`);
+        animaticAudio.play().catch(() => {});
+      }
+    }
+    index += 1;
+    animaticTimer = setTimeout(step, Math.max(500, Number(shot.duration) * 1000));
+  };
+  step();
+}
+function openStage(k) {
+  if (!canLeave()) return;
+  dirty = false;
+  if (["brief", "script"].includes(k)) {
+    view = "workflow";
+    flowTab = k;
+  } else
+    view = {
+      storyboard: "shots",
+      assets: "candidates",
+      assembly: "review",
+      review: "review",
+    }[k];
+  render();
+}
+document.addEventListener("change", (e) => {
+  if (e.target.id === "batch-role") {
+    updateBatchScope();
+    return;
+  }
+  if (e.target.dataset.action === "shot-filter") {
+    if (canLeave()) {
+      dirty = false;
+      selectedShot = e.target.value;
+      compareIds = [];
+      render();
+    } else render();
+    return;
+  }
+  if (e.target.closest("#page form")) {
+    dirty = true;
+    e.target.closest("form").dataset.dirty = "true";
+    if ($(".top-actions .save"))
+      $(".top-actions .save").textContent = "有未保存的修改";
+  }
+});
+document.addEventListener("input", (e) => {
+  if (e.target.closest("#page form")) {
+    dirty = true;
+    e.target.closest("form").dataset.dirty = "true";
+    if ($(".top-actions .save"))
+      $(".top-actions .save").textContent = "有未保存的修改";
+  }
+});
+document.addEventListener("submit", async (e) => {
+  const f = e.target;
+  if (!f.dataset.form) return;
+  e.preventDefault();
+  const v = Object.fromEntries(new FormData(f));
+  savingForm = f;
+  let ok = false;
+  switch (f.dataset.form) {
+    case "new-project":
+      try {
+        const next = await api("/api/projects", { name: v.name, copy_from: v.copy_from || null });
+        $("#modal").close();
+        dirty = false;
+        await refreshList();
+        await openProject(next.id);
+        view = "workflow";
+        flowTab = "brief";
+        render();
+        toast("项目已创建");
+      } catch (err) {
+        toast(err.message, true);
+      }
+      break;
+    case "brief":
+      await mutate("brief", {
+        name: v.name,
+        brief: {
+          topic: v.topic,
+          audience: v.audience,
+          style: v.style,
+          style_anchor: v.style_anchor,
+          ratio: v.ratio,
+          duration: Number(v.duration),
+          budget: Number(v.budget),
+        },
+      });
+      break;
+    case "script":
+      await mutate("script", { script: v.script });
+      break;
+    case "shot":
+      await mutate("shot", {
+        ...v,
+        shot_id: f.dataset.id,
+        duration: Number(v.duration),
+      });
+      break;
+    case "role": {
+      const id = f.dataset.id;
+      await mutate("role", {
+        role_id: id,
+        provider: v["provider-" + id],
+        model: v["model-" + id],
+        notes: v["notes-" + id],
+        mode: v["mode-" + id],
+        seed: v.seed === "on",
+      });
+      break;
+    }
+    case "batch": {
+      const role = p.roles.find((r) => r.id === v.role_id);
+      if (!role) {
+        toast("模型岗位不存在", true);
+        break;
+      }
+      const body = { role_id: v.role_id, unit_cost: Number(v.unit_cost), confirm_paid: v.confirm_paid === "1" };
+      if (["image", "video", "audio", "review"].includes(role.kind)) {
+        const chosen =
+          v.shot_id === "all"
+            ? activeShots().filter((s) => role.kind !== "review" || s.selected)
+            : activeShots().filter((s) => s.id === v.shot_id);
+        body.shot_ids = chosen.map((s) => s.id);
+        if (!body.shot_ids.length) {
+          toast(
+            role.kind === "review" ? "没有已采用素材的镜头" : "请选择镜头",
+            true,
+          );
+          break;
+        }
+      }
+      if (["image", "video"].includes(role.kind)) {
+        body.count = Number(v.count);
+        body.seed = Number(v.seed);
+      }
+      ok = await mutate("batch", body, "外部执行任务已建立");
+      if (ok) {
+        $("#modal").close();
+        view = "tasks";
+        render();
+      }
+      break;
+    }
+    case "text-result":
+      if (
+        await mutate(
+          "job_text_result",
+          { job_id: f.dataset.id, text: v.text },
+          "文本结果已保存",
+        )
+      ) {
+        $("#modal").close();
+        render();
+      }
+      break;
+    case "candidate":
+      await mutate("candidate", {
+        shot_id: f.dataset.shot,
+        asset_id: f.dataset.id,
+        rating: Number(v.rating),
+        notes: v.notes,
+      });
+      break;
+    case "review":
+      await mutate("review", {
+        notes: v.notes,
+        checks: Object.fromEntries(
+          ["picture", "audio", "rights", "spec"].map((k) => [k, v[k] === "on"]),
+        ),
+      });
+      break;
+  }
+});
+document.addEventListener("dragover", (e) => {
+  const zone = e.target.closest("[data-dropzone]");
+  if (!zone) return;
+  e.preventDefault();
+  zone.classList.add("dragover");
+});
+document.addEventListener("dragleave", (e) => {
+  const zone = e.target.closest("[data-dropzone]");
+  if (zone) zone.classList.remove("dragover");
+});
+document.addEventListener("drop", async (e) => {
+  const zone = e.target.closest("[data-dropzone]");
+  if (!zone) return;
+  e.preventDefault();
+  zone.classList.remove("dragover");
+  await uploadFiles(e.dataTransfer.files, zone.dataset.sid, null, false, "candidate");
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && e.target.matches('article[data-action], [data-action="lightbox"]'))
+    e.target.click();
+});
+window.addEventListener("beforeunload", (e) => {
+  if (dirty) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+});
+async function boot() {
+  try {
+    await refreshList();
+    let nav = null;
+    try {
+      nav = JSON.parse(localStorage.getItem("frameflow.nav") || "null");
+    } catch (e) {}
+    let id = (nav && nav.project) || localStorage.getItem("frameflow.project");
+    if (!projects.some((x) => x.id === id)) id = projects[0]?.id;
+    if (!id) throw Error("项目列表为空，请重启服务初始化");
+    p = await api("/api/projects/" + id);
+    selectedShot = p.shots[0]?.id || null;
+    if (nav && nav.project === id) {
+      view = "overview";
+      flowTab = "brief";
+      if (navs.some((n) => n[0] === nav.view)) view = nav.view;
+      if (p.shots.some((s) => s.id === nav.shot)) selectedShot = nav.shot;
+      if (["brief", "script", "status"].includes(nav.tab)) flowTab = nav.tab;
+    }
+    localStorage.setItem("frameflow.project", id);
+    render();
+    if (!jobPollTimer) jobPollTimer = setInterval(refreshJobsView, 2500);
+  } catch (e) {
+    $("#app").innerHTML =
+      `<div class="boot">本地服务暂时不可用<span>${esc(e.message)}。请启动工作区根目录中的“启动视频工作台.command”后刷新。</span></div>`;
+  }
+}
+boot();
