@@ -1,0 +1,62 @@
+name: Retain Latest 3 Versions
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prune-versions:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full tags and history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Sync GitHub Releases and retain only latest 3 versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # 1. Collect all v* tags sorted newest-first by commit timestamp
+          mapfile -t TAGS < <(git for-each-ref --sort=-creatordate --format='%(refname:short)' 'refs/tags/v*')
+          echo "Detected version tags (${#TAGS[@]}): ${TAGS[*]:-none}"
+
+          # 2. Ensure newest <= 3 tags each have a corresponding GitHub Release
+          KEEP=("${TAGS[@]:0:3}")
+          for tag in "${KEEP[@]}"; do
+            if ! gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+              msg="$(git log -1 --format='%s' "$tag" 2>/dev/null || echo "Release $tag")"
+              gh release create "$tag" --repo "$REPO" --title "$tag" --notes "$msg"
+            fi
+          done
+
+          # 3. Delete any GitHub Releases not in KEEP (or beyond newest 3)
+          mapfile -t REL_TAGS < <(gh release list --repo "$REPO" --limit 100 --json tagName --jq '.[].tagName')
+          for rtag in "${REL_TAGS[@]}"; do
+            keep_it=0
+            for k in "${KEEP[@]}"; do
+              if [[ "$rtag" == "$k" ]]; then keep_it=1; break; fi
+            done
+            if [[ $keep_it -eq 0 ]]; then
+              echo "Deleting old GitHub Release: $rtag"
+              gh release delete "$rtag" --repo "$REPO" --yes || true
+            fi
+          done
+
+          # 4. Delete any remote v* git tags beyond newest 3
+          if (( ${#TAGS[@]} > 3 )); then
+            for old_tag in "${TAGS[@]:3}"; do
+              echo "Deleting old remote tag: $old_tag"
+              git push origin ":refs/tags/$old_tag" || true
+            done
+          fi

@@ -1,0 +1,14 @@
+# User data, local config, runtime logs and credentials must never be committed.
+data/
+_tmp/
+backups/
+logs/
+config.local.json
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+__pycache__/
+*.pyc
+.DS_Store
